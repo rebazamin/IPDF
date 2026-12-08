@@ -20,6 +20,7 @@ Main finder værktøjerne i disse mapper: `<resources>/bin`, `PATH`, `/opt/homeb
 - **Komprimering.** På niveau medium genkomprimeres der nu på niveau 9 i stedet for 6, fordi niveau 6 gav en større fil end kilden. Fejler QPDF på en fil, bruges pdf-lib i stedet, og beskeden viser de faktiske størrelser før og efter.
 - **OCR.** Tesseract og dens installerede sprog bliver fundet, og `canRunOcr` kræver nu både OCRmyPDF og Tesseract. Mangler et valgt sprog, får brugeren en dansk fejl, der nævner sproget, før noget køres. Fejlen bliver også genkendt i OCRmyPDF's eget output.
 - **Renderer serveres fra `app://renderer/`** i stedet for `file://`, så pdf.js' fetch, module worker, cmaps, fonts og wasm samt CSP `'self'` opfører sig som i browseren. Der er beskyttelse mod sti-traversering, og IPC-afsender og navigation kontrolleres mod denne oprindelse.
+- **CI og røgtest.** `src/main/smoke-test.ts` starter den byggede app i et rigtigt vindue og kontrollerer den. CI installerer de native værktøjer og kører alle tests, før installationsfilerne bygges.
 - Uændret: contextIsolation, sandbox, validering af IPC-input, at stier kun godkendes via dialog, at værktøjer startes uden shell, og at adgangskoder kun findes i en midlertidig argumentfil med rettighed 0600, som slettes igen.
 
 ## Test
@@ -50,21 +51,23 @@ Frontendens produktionskode blev bundlet og kørt i Chromium. `window.electronAP
 
 Testen bruger Playwright og et midlertidigt zustand-shim, fordi pakkerne ikke kunne installeres i agent-miljøet, og ligger derfor ikke i repoet.
 
-### Kun testet med testdobbelt
+### Verificeret i CI med rigtige pakker, rigtig OCRmyPDF og rigtig Electron
 
-- **OCR-succes.** OCRmyPDF var ikke installeret, så en testdobbelt med samme kommandolinje brugte rigtig `pdftoppm`, `tesseract` og `qpdf`. Den scannede side blev søgbar ("INVOICE NUMBER 4711"), og sprog og deskew blev videregivet korrekt. Selve OCRmyPDF er altså ikke kørt.
+Hvert push til `main` og `feat/**` kører jobbet **Verify** på Ubuntu 24.04 med Electron 38.8.6, QPDF 11.9.0, OCRmyPDF 15.2 og Tesseract med dansk og engelsk (`.github/workflows/build.yml`):
 
-## Mangler (blokeret i agent-miljøet)
+| Trin | Resultat (kørsel 48066595680) |
+| --- | --- |
+| `npm ci`, `npm run typecheck`, `npm run build:web`, `npm run build` | Bestået med de rigtige typer og pakker |
+| `npm run test:backend` | 41/41. Ved OCR med dansk og engelsk samt deskew gennem rigtig OCRmyPDF bliver den scannede side søgbar. |
+| Røgtest i et rigtigt Electron-vindue under Xvfb (`IPDF_SMOKE_TEST=1`) | Bestået. Renderer indlæses fra `app://renderer/`, og preload og IPC svarer. pdf.js' hjælpefiler hentes, og en rigtig PDF åbnes via træk og slip og tegnes med canvas og tekstlag. |
+| Installationsfiler | Windows `.exe` (NSIS) og macOS `.dmg` (arm64 + x64) bygget og uploadet som artefakter |
 
-Miljøet har ingen netadgang til `npm install`, så Electron og byggeværktøjerne kunne ikke installeres, og hverken OCRmyPDF eller Ghostscript kunne installeres. Kør følgende på en udviklermaskine:
+`package-lock.json` er genereret i CI og committet, så alle builds bruger de samme versioner.
 
-1. Byg: `npm install && npm run typecheck && npm run build:web && npm run build`.
-2. Electron: `npm run dev:electron`, derefter `npm run build && npm run preview`. Kontrollér at:
-   - renderer indlæses fra `app://renderer/index.html` med tekstlag og miniaturer,
-   - pdf.js-workeren starter,
-   - native Åbn, Gem og Gem som virker, inklusive annullering.
-3. OCR med rigtig OCRmyPDF: installér `ocrmypdf` og den danske sprogpakke (`tesseract-ocr-dan`). Kør derefter Scan og OCR på en scannet side med Dansk og "Ret skæve scanninger op". Kontrollér, at teksten kan søges med Ctrl+F i en anden PDF-læser. `npm run test:backend` kører OCR-succestesten automatisk, når OCRmyPDF, Tesseract og `pdftoppm` er installeret.
-4. De byggede installationsfiler: åbn en fil og vælg Gem som i `.exe` og `.dmg` fra GitHub Actions. Det kræver, at `package-lock.json` er committet.
+## Mangler
+
+- **Manuel test af installationsfilerne** på en rigtig Windows- og Mac-maskine: åbn en fil og vælg Gem som i native dialoger, og prøv OCR med OCRmyPDF installeret. CI dækker Linux.
+- **macOS:** Appen er ikke kodesigneret. Ved første start skal man højreklikke og vælge Åbn, eller køre `xattr -cr "/Applications/PDF Editor.app"`.
 
 ## Kendte begrænsninger
 
