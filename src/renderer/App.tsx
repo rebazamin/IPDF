@@ -1,11 +1,3 @@
-/**
- * IPDF Studio – hovedlayout.
- *
- * Al tilstand ligger i useStudioSession() og sendes ned som props, så den kan
- * erstattes af Zustand-storen i src/renderer/store uden at røre komponenterne.
- * Render-enginen (pdfjs) kobles på via CanvasArea.renderPage og
- * ThumbnailSidebar.renderThumbnail.
- */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_OCR_LANGUAGES, type CompressionLevel, type ToolType } from '../shared/types';
 import { CanvasArea } from './components/CanvasArea';
@@ -29,7 +21,8 @@ import { ThumbnailSidebar } from './components/ThumbnailSidebar';
 import { CompressOptions, OcrOptions, type OcrSettings } from './components/ToolOptions';
 import { ToolPanel } from './components/ToolPanel';
 import { TopBar, type Theme } from './components/TopBar';
-import { useStudioSession } from './components/useStudioSession';
+import { useStudioSession, useStudioStore } from './store/session';
+import { PageView } from './engines/PageView';
 import { WorkspaceRail } from './components/WorkspaceRail';
 import { isElectron } from './platform/pdf-api';
 
@@ -259,6 +252,21 @@ export default function App(): React.JSX.Element {
       }
       if (state.blocked) return;
 
+      if (state.hasDocument && !isTypingTarget(event.target)) {
+        const store = useStudioStore.getState();
+        if (mod && (key === 'z' || key === 'y')) {
+          event.preventDefault();
+          if (key === 'y' || event.shiftKey) store.redo();
+          else store.undo();
+          return;
+        }
+        const doc = store.documents.find(d => d.state.id === store.activeDocumentId);
+        if ((key === 'delete' || key === 'backspace') && doc?.selectedAnnotationId) {
+          event.preventDefault();
+          store.removeAnnotation(doc.selectedAnnotationId);
+          return;
+        }
+      }
       if (mod) {
         if (key === 'o') {
           event.preventDefault();
@@ -334,6 +342,7 @@ export default function App(): React.JSX.Element {
             pages={activeDocument.state.pages}
             pageSizes={activeDocument.pageSizes}
             activePage={activeDocument.state.activePage}
+            renderThumbnail={(n, w) => <PageView key={activeDocument.state.id} doc={activeDocument} pageNumber={n} widthPx={w} thumbnail />}
             onSelectPage={session.setActivePage}
             onRotatePage={session.rotatePage}
             onToggleDeletePage={session.togglePageDeleted}
@@ -358,6 +367,7 @@ export default function App(): React.JSX.Element {
           onOpen={() => runCommand('open')}
           onDropFiles={(files) => void session.openDroppedFiles(files)}
           onSelectPage={session.setActivePage}
+          renderPage={activeDocument ? (n, w, h) => <PageView key={activeDocument.state.id} doc={activeDocument} pageNumber={n} widthPx={w} heightPx={h} /> : undefined}
           onFitZoom={session.setZoom}
           showGrid={showGrid}
           showRulers={showRulers}
@@ -366,6 +376,10 @@ export default function App(): React.JSX.Element {
             <FloatingDock
               activeTool={activeTool}
               disabled={false}
+              onUndo={session.undo}
+              onRedo={session.redo}
+              canUndo={session.canUndo}
+              canRedo={session.canRedo}
               onSelectTool={selectTool}
               shortcutModifier={MOD}
             />
