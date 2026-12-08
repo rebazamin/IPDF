@@ -6,14 +6,16 @@
  *  - Fallback til pdf-lib, når QPDF/OCRmyPDF ikke er installeret
  */
 import { randomUUID } from 'node:crypto';
-import { readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { chmod, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
   dialog,
   ipcMain,
+  net,
+  protocol,
   session,
   shell,
   type IpcMainInvokeEvent,
@@ -44,6 +46,8 @@ import {
   compressWithQpdf,
   encryptWithQpdf,
   getToolStatus,
+  missingLanguageMessage,
+  missingOcrLanguages,
   ocrWithOcrmypdf,
   ToolError,
   withTempDir,
@@ -64,8 +68,43 @@ import {
 
 const DEV_SERVER_URL = !app.isPackaged ? process.env['ELECTRON_RENDERER_URL'] : undefined;
 const PRELOAD_PATH = join(__dirname, '../preload/index.js');
-const RENDERER_INDEX_PATH = join(__dirname, '../renderer/index.html');
-const RENDERER_INDEX_URL = pathToFileURL(RENDERER_INDEX_PATH).href;
+const RENDERER_ROOT = join(__dirname, '../renderer');
+
+/**
+ * Den byggede renderer serveres fra app://renderer/ i stedet for file://.
+ * Så virker fetch, module workers og CSP 'self' for pdf.js (cmaps, fonts, wasm)
+ * præcis som i browseren, og renderer får ingen generel file://-adgang.
+ */
+const APP_SCHEME = 'app';
+const APP_HOST = 'renderer';
+const RENDERER_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
+const RENDERER_INDEX_URL = `${RENDERER_ORIGIN}/index.html`;
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: APP_SCHEME,
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true },
+  },
+]);
+
+function registerAppProtocol(): void {
+  protocol.handle(APP_SCHEME, async (request) => {
+    const url = new URL(request.url);
+    if (url.host !== APP_HOST) return new Response('Not found', { status: 404 });
+    const pathname = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+    const target = resolve(RENDERER_ROOT, `.${pathname}`);
+    const rel = relative(RENDERER_ROOT, target);
+    if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return net.fetch(pathToFileURL(target).href);
+  });
+}
+
+function isRendererUrl(url: string): boolean {
+  if (DEV_SERVER_URL !== undefined && url.startsWith(DEV_SERVER_URL)) return true;
+  return url === RENDERER_ORIGIN || url.startsWith(`${RENDERER_ORIGIN}/`);
+}
 
 const PDF_FILTERS = [{ name: 'PDF-dokumenter', extensions: ['pdf'] }];
 
@@ -79,6 +118,17 @@ let mainWindow: BrowserWindow | null = null;
 /* ------------------------------------------------------------------ */
 
 const approvedPaths = new Set<string>();
+
+/** Sidst brugte mappe i en fil-dialog – bruges som startmappe i næste dialog. */
+let lastDirectory: string | null = null;
+
+function rememberDirectory(filePath: string): void {
+  lastDirectory = dirname(filePath);
+}
+
+function dialogDirectory(): string {
+  return lastDirectory ?? app.getPath('documents');
+}
 
 function normalizePath(filePath: string): string {
   const absolute = resolve(filePath);
@@ -105,6 +155,7 @@ function toErrorResult(error: unknown): ErrorResult {
   if (error instanceof ValidationError) return errorResult(error.code, error.message);
   if (error instanceof PdfOpsError) return errorResult(error.code, error.message);
   if (error instanceof ToolError) return errorResult('ENGINE_FAILED', error.message);
+  if (error instanceof EngineUnavailableError) return errorResult('ENGINE_UNAVAILABLE', error.message);
   if (error instanceof FileAccessError) return errorResult(error.code, error.message);
   const message = error instanceof Error ? error.message : 'Ukendt fejl.';
   console.error('[main] Uventet fejl:', error);
@@ -152,18 +203,40 @@ async function readPdfFromDisk(filePath: string): Promise<OpenedPdfFile> {
   return { filePath, fileName, sizeBytes: data.byteLength, data };
 }
 
-/** Atomisk skrivning: skriv til midlertidig fil i samme mappe og omdøb. */
+/**
+ * Atomisk skrivning af præcis de bytes, renderer har sendt:
+ *  1. skriv til en midlertidig fil i samme mappe og fsync den,
+ *  2. omdøb den over destinationen (atomisk på samme filsystem).
+ * Fejler et trin, fjernes den midlertidige fil, og den eksisterende fil er urørt.
+ * Et symlink følges, så linket bevares og målet opdateres.
+ */
 async function writeFileAtomic(filePath: string, data: Uint8Array): Promise<void> {
-  const tempPath = join(dirname(filePath), `.${basename(filePath)}.${randomUUID()}.tmp`);
+  let target = filePath;
+  let existingMode: number | null = null;
   try {
-    await writeFile(tempPath, data);
-    await rename(tempPath, filePath);
+    target = await realpath(filePath);
+    existingMode = (await stat(target)).mode & 0o777;
+  } catch {
+    // Ny fil – intet at bevare.
+  }
+
+  const tempPath = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`);
+  try {
+    const handle = await open(tempPath, 'wx', existingMode ?? 0o644);
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (existingMode !== null) await chmod(tempPath, existingMode);
+    await rename(tempPath, target);
   } catch (error: unknown) {
     await rm(tempPath, { force: true });
     const reason = error instanceof Error ? error.message : 'ukendt årsag';
     throw new FileAccessError(
       'WRITE_FAILED',
-      `Filen kunne ikke gemmes (${reason}). Er den åben i et andet program?`,
+      `Filen kunne ikke gemmes (${reason}). Den eksisterende fil er ikke ændret. Er den åben i et andet program?`,
     );
   }
 }
@@ -203,9 +276,7 @@ async function resolveSource(source: PdfSource): Promise<NamedPdfBuffer> {
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
   const frame = event.senderFrame;
   if (frame === null || frame.parent !== null) return false;
-  const url = frame.url;
-  if (DEV_SERVER_URL !== undefined && url.startsWith(DEV_SERVER_URL)) return true;
-  return url.startsWith(RENDERER_INDEX_URL);
+  return isRendererUrl(frame.url);
 }
 
 function handle<TResult>(
@@ -301,11 +372,42 @@ function formatBytes(bytes: number): string {
 /* IPC-handlers                                                        */
 /* ------------------------------------------------------------------ */
 
+class EngineUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EngineUnavailableError';
+  }
+}
+
+/** Læser taskId uden at kræve, at resten af forespørgslen er gyldig. */
+function peekTaskId(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined;
+  const value = (payload as Record<string, unknown>)['taskId'];
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : undefined;
+}
+
+/**
+ * Fælles indgang for lange opgaver: validering, taskId, progress og slutstatus.
+ * Også valideringsfejl og manglende værktøjer sender en 'failed'-hændelse med
+ * samme taskId, så UI'et altid får en afslutning.
+ */
+function handleOperation<TRequest>(
+  channel: string,
+  operation: PdfOperation,
+  parse: (payload: unknown) => TRequest,
+  work: (request: TRequest, report: ProgressReporter) => Promise<OperationOutput>,
+): void {
+  handle<PdfOperationResult>(channel, async (event, payload) =>
+    runOperation(event, operation, peekTaskId(payload), async (report) => work(parse(payload), report)),
+  );
+}
+
 function registerIpcHandlers(): void {
   handle<OpenFileResult>(IPC_CHANNELS.openFileDialog, async (event) => {
     try {
       const options: OpenDialogOptions = {
         title: 'Åbn PDF',
+        defaultPath: dialogDirectory(),
         properties: ['openFile'],
         filters: PDF_FILTERS,
       };
@@ -314,6 +416,7 @@ function registerIpcHandlers(): void {
       const filePath = result.filePaths[0];
       if (result.canceled || filePath === undefined) return { status: 'canceled' };
 
+      rememberDirectory(filePath);
       const file = await readPdfFromDisk(filePath);
       approvePath(filePath);
       app.addRecentDocument(filePath);
@@ -327,12 +430,15 @@ function registerIpcHandlers(): void {
     try {
       const options: OpenDialogOptions = {
         title: 'Vælg PDF-filer',
+        defaultPath: dialogDirectory(),
         properties: ['openFile', 'multiSelections'],
         filters: PDF_FILTERS,
       };
       const win = parentWindow(event);
       const result = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
       if (result.canceled || result.filePaths.length === 0) return { status: 'canceled' };
+      const firstPath = result.filePaths[0];
+      if (firstPath !== undefined) rememberDirectory(firstPath);
 
       const files: OpenedPdfFile[] = [];
       const rejected: RejectedFile[] = [];
@@ -361,7 +467,7 @@ function registerIpcHandlers(): void {
 
       const options = {
         title: 'Gem PDF',
-        defaultPath: join(app.getPath('documents'), sanitizeFileName(request.defaultFileName)),
+        defaultPath: join(dialogDirectory(), sanitizeFileName(request.defaultFileName)),
         filters: PDF_FILTERS,
       };
       const win = parentWindow(event);
@@ -372,6 +478,7 @@ function registerIpcHandlers(): void {
 
       const filePath = ensurePdfExtension(result.filePath);
       await writeFileAtomic(filePath, request.data);
+      rememberDirectory(filePath);
       approvePath(filePath);
       app.addRecentDocument(filePath);
       return { status: 'saved', filePath, fileName: basename(filePath), bytesWritten: request.data.byteLength };
@@ -400,58 +507,42 @@ function registerIpcHandlers(): void {
     }
   });
 
-  handle<PdfOperationResult>(IPC_CHANNELS.mergePdfs, async (event, payload) => {
-    let request;
-    try {
-      request = parseMergeRequest(payload);
-    } catch (error: unknown) {
-      return { ...toErrorResult(error), taskId: randomUUID() };
+  handleOperation(IPC_CHANNELS.mergePdfs, 'merge', parseMergeRequest, async ({ sources }, report) => {
+    const inputs: NamedPdfBuffer[] = [];
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      if (source === undefined) continue;
+      report('reading', (i / sources.length) * 30, `Læser fil ${i + 1} af ${sources.length}…`);
+      inputs.push(await resolveSource(source));
     }
-    const { sources } = request;
-    return runOperation(event, 'merge', request.taskId, async (report) => {
-      const inputs: NamedPdfBuffer[] = [];
-      for (let i = 0; i < sources.length; i += 1) {
-        const source = sources[i];
-        if (source === undefined) continue;
-        report('reading', (i / sources.length) * 30, `Læser fil ${i + 1} af ${sources.length}…`);
-        inputs.push(await resolveSource(source));
-      }
-      const inputBytes = inputs.reduce((sum, input) => sum + input.data.byteLength, 0);
-      const data = await mergePdfBuffers(inputs, (done, total) => {
-        report('processing', 30 + (done / total) * 65, `Fletter fil ${done} af ${total}…`);
-      });
-      return {
-        engine: 'pdf-lib',
-        data,
-        inputBytes,
-        message: `${inputs.length} filer flettet (${formatBytes(data.byteLength)}).`,
-      };
+    const inputBytes = inputs.reduce((sum, input) => sum + input.data.byteLength, 0);
+    const data = await mergePdfBuffers(inputs, (done, total) => {
+      report('processing', 30 + (done / total) * 65, `Fletter fil ${done} af ${total}…`);
     });
+    return {
+      engine: 'pdf-lib',
+      data,
+      inputBytes,
+      message: `${inputs.length} filer flettet i den valgte rækkefølge (${formatBytes(data.byteLength)}).`,
+    };
   });
 
-  handle<PdfOperationResult>(IPC_CHANNELS.compressPdf, async (event, payload) => {
-    let request;
-    try {
-      request = parseCompressRequest(payload);
-    } catch (error: unknown) {
-      return { ...toErrorResult(error), taskId: randomUUID() };
-    }
-    const { source, level } = request;
-    return runOperation(event, 'compress', request.taskId, async (report) => {
-      report('reading', 5, 'Læser PDF…');
-      const input = await resolveSource(source);
-      const tools = await getToolStatus();
+  handleOperation(IPC_CHANNELS.compressPdf, 'compress', parseCompressRequest, async ({ source, level }, report) => {
+    report('reading', 5, 'Læser PDF…');
+    const input = await resolveSource(source);
+    const tools = await getToolStatus();
 
-      let engine: ProcessingEngine;
-      let data: Uint8Array;
-      if (tools.qpdfPath !== null) {
-        const qpdfPath = tools.qpdfPath;
-        engine = 'qpdf';
+    let engine: ProcessingEngine = 'pdf-lib';
+    let data: Uint8Array | null = null;
+    let note = '';
+    if (tools.qpdfPath !== null) {
+      const qpdfPath = tools.qpdfPath;
+      try {
         data = await withTempDir(async (dir) => {
           const inputPath = join(dir, 'input.pdf');
           const outputPath = join(dir, 'output.pdf');
           await writeFile(inputPath, input.data);
-          const stop = startHeartbeat(report, 'Komprimerer med QPDF…', 15, 90);
+          const stop = startHeartbeat(report, `Komprimerer med QPDF (${level})…`, 15, 90);
           try {
             await compressWithQpdf(qpdfPath, inputPath, outputPath, level);
           } finally {
@@ -460,106 +551,101 @@ function registerIpcHandlers(): void {
           const output = await readFile(outputPath);
           return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
         });
-        if (data.byteLength >= input.data.byteLength) data = input.data;
-      } else {
-        engine = 'pdf-lib';
-        report('processing', 30, 'QPDF ikke fundet – bruger indbygget komprimering…');
-        data = await compressPdfBuffer(input);
+        engine = 'qpdf';
+      } catch (error: unknown) {
+        if (!(error instanceof ToolError)) throw error;
+        // QPDF afviste filen – prøv den indbyggede komprimering i stedet.
+        note = ' QPDF kunne ikke behandle filen, så den indbyggede komprimering blev brugt.';
       }
+    } else {
+      note = ' QPDF er ikke installeret, så den indbyggede komprimering blev brugt.';
+    }
+    if (data === null) {
+      report('processing', 40, 'Komprimerer med indbygget motor…');
+      data = await compressPdfBuffer(input);
+      engine = 'pdf-lib';
+    }
+    if (data.byteLength >= input.data.byteLength) data = input.data;
 
-      const saved = input.data.byteLength - data.byteLength;
-      const percent = input.data.byteLength > 0 ? Math.round((saved / input.data.byteLength) * 100) : 0;
-      const message =
-        saved > 0
-          ? `Komprimeret fra ${formatBytes(input.data.byteLength)} til ${formatBytes(data.byteLength)} (−${percent} %).`
-          : 'Filen er allerede optimeret – ingen yderligere besparelse.';
-      return { engine, data, inputBytes: input.data.byteLength, message };
-    });
+    const before = input.data.byteLength;
+    const after = data.byteLength;
+    const percent = before > 0 ? Math.round(((before - after) / before) * 100) : 0;
+    const message =
+      after >= before
+        ? `Ingen besparelse: filen er stadig ${formatBytes(before)}.${note}`
+        : percent < 1
+          ? `Kun minimal besparelse (${formatBytes(before)} → ${formatBytes(after)}).${engine === 'qpdf' && level !== 'high' ? ' Prøv niveauet "Kraftig".' : ''}${note}`
+          : `Komprimeret fra ${formatBytes(before)} til ${formatBytes(after)} (−${percent} %).${note}`;
+    return { engine, data, inputBytes: before, message };
   });
 
-  handle<PdfOperationResult>(IPC_CHANNELS.encryptPdf, async (event, payload) => {
-    let request;
-    try {
-      request = parseEncryptRequest(payload);
-    } catch (error: unknown) {
-      return { ...toErrorResult(error), taskId: randomUUID() };
-    }
+  handleOperation(IPC_CHANNELS.encryptPdf, 'encrypt', parseEncryptRequest, async (request, report) => {
     const tools = await getToolStatus();
-    if (tools.qpdfPath === null || !tools.qpdfSupportsEncryption) {
-      const message =
-        tools.qpdfPath === null
-          ? 'Kryptering kræver QPDF. Installér QPDF 11.7 eller nyere og genstart programmet.'
-          : 'Den installerede QPDF er for gammel. Kryptering kræver QPDF 11.7 eller nyere.';
-      return { ...errorResult('ENGINE_UNAVAILABLE', message), taskId: request.taskId ?? randomUUID() };
+    if (tools.qpdfPath === null) {
+      throw new EngineUnavailableError('Kryptering kræver QPDF 11.7 eller nyere. Installér QPDF og genstart programmet.');
+    }
+    if (!tools.qpdfSupportsEncryption) {
+      throw new EngineUnavailableError(
+        `Den installerede QPDF (${tools.qpdfVersion ?? 'ukendt version'}) er for gammel. Kryptering kræver QPDF 11.7 eller nyere.`,
+      );
     }
     const qpdfPath = tools.qpdfPath;
     const { source, userPassword, ownerPassword, permissions } = request;
 
-    return runOperation(event, 'encrypt', request.taskId, async (report) => {
-      report('reading', 10, 'Læser PDF…');
-      const input = await resolveSource(source);
-      const data = await withTempDir(async (dir) => {
-        const inputPath = join(dir, 'input.pdf');
-        const outputPath = join(dir, 'output.pdf');
-        await writeFile(inputPath, input.data);
-        report('processing', 40, 'Krypterer med AES-256…');
-        await encryptWithQpdf(qpdfPath, dir, inputPath, outputPath, userPassword, ownerPassword, permissions);
-        report('writing', 90, 'Klargør krypteret fil…');
-        const output = await readFile(outputPath);
-        return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
-      });
-      return {
-        engine: 'qpdf',
-        data,
-        inputBytes: input.data.byteLength,
-        message: 'PDF krypteret med AES-256.',
-      };
+    report('reading', 10, 'Læser PDF…');
+    const input = await resolveSource(source);
+    const data = await withTempDir(async (dir) => {
+      const inputPath = join(dir, 'input.pdf');
+      const outputPath = join(dir, 'output.pdf');
+      await writeFile(inputPath, input.data);
+      report('processing', 40, 'Krypterer med AES-256…');
+      await encryptWithQpdf(qpdfPath, dir, inputPath, outputPath, userPassword, ownerPassword, permissions);
+      report('writing', 90, 'Klargør krypteret fil…');
+      const output = await readFile(outputPath);
+      return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
     });
+    return {
+      engine: 'qpdf',
+      data,
+      inputBytes: input.data.byteLength,
+      message: userPassword.length > 0 ? 'PDF krypteret med AES-256 og adgangskode.' : 'PDF krypteret med AES-256 (rettigheder låst).',
+    };
   });
 
-  handle<PdfOperationResult>(IPC_CHANNELS.runOcr, async (event, payload) => {
-    let request;
-    try {
-      request = parseOcrRequest(payload);
-    } catch (error: unknown) {
-      return { ...toErrorResult(error), taskId: randomUUID() };
-    }
+  handleOperation(IPC_CHANNELS.runOcr, 'ocr', parseOcrRequest, async ({ source, languages, deskew }, report) => {
     const tools = await getToolStatus();
-    if (tools.ocrmypdfPath === null) {
-      return {
-        ...errorResult(
-          'ENGINE_UNAVAILABLE',
-          'OCR kræver OCRmyPDF og Tesseract (med de valgte sprogpakker). Installér dem og genstart programmet.',
-        ),
-        taskId: request.taskId ?? randomUUID(),
-      };
+    if (tools.ocrmypdfPath === null || tools.tesseractPath === null) {
+      throw new EngineUnavailableError(
+        tools.ocrmypdfPath === null
+          ? 'OCR kræver OCRmyPDF og Tesseract. Installér dem og genstart programmet.'
+          : 'OCR kræver Tesseract. Installér Tesseract og genstart programmet.',
+      );
     }
+    const missing = missingOcrLanguages(languages, tools.tesseractLanguages);
+    if (missing.length > 0) throw new EngineUnavailableError(missingLanguageMessage(missing));
     const ocrmypdfPath = tools.ocrmypdfPath;
-    const { source, languages, deskew } = request;
 
-    return runOperation(event, 'ocr', request.taskId, async (report) => {
-      report('reading', 5, 'Læser PDF…');
-      const input = await resolveSource(source);
-      const data = await withTempDir(async (dir) => {
-        const inputPath = join(dir, 'input.pdf');
-        const outputPath = join(dir, 'output.pdf');
-        await writeFile(inputPath, input.data);
-        const stop = startHeartbeat(report, `Kører tekstgenkendelse (${languages.join(', ')})…`, 10, 95);
-        try {
-          await ocrWithOcrmypdf(ocrmypdfPath, inputPath, outputPath, languages, deskew);
-        } finally {
-          stop();
-        }
-        const output = await readFile(outputPath);
-        return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
-      });
-      return {
-        engine: 'ocrmypdf',
-        data,
-        inputBytes: input.data.byteLength,
-        message: 'Tekstgenkendelse fuldført – dokumentet er nu søgbart.',
-      };
+    report('reading', 5, 'Læser PDF…');
+    const input = await resolveSource(source);
+    const data = await withTempDir(async (dir) => {
+      const inputPath = join(dir, 'input.pdf');
+      const outputPath = join(dir, 'output.pdf');
+      await writeFile(inputPath, input.data);
+      const stop = startHeartbeat(report, `Kører tekstgenkendelse (${languages.join(', ')})…`, 10, 95);
+      try {
+        await ocrWithOcrmypdf(ocrmypdfPath, inputPath, outputPath, languages, deskew);
+      } finally {
+        stop();
+      }
+      const output = await readFile(outputPath);
+      return new Uint8Array(output.buffer, output.byteOffset, output.byteLength);
     });
+    return {
+      engine: 'ocrmypdf',
+      data,
+      inputBytes: input.data.byteLength,
+      message: 'Tekstgenkendelse fuldført – dokumentet er nu søgbart.',
+    };
   });
 
   handle<EngineCapabilities>(IPC_CHANNELS.getCapabilities, async () => {
@@ -569,11 +655,11 @@ function registerIpcHandlers(): void {
       runtime: 'electron',
       platform,
       qpdf: tools.qpdfPath !== null,
-      ocr: tools.ocrmypdfPath !== null,
+      ocr: tools.ocrmypdfPath !== null && tools.tesseractPath !== null,
       canMerge: true,
       canCompress: true,
       canEncrypt: tools.qpdfPath !== null && tools.qpdfSupportsEncryption,
-      canRunOcr: tools.ocrmypdfPath !== null,
+      canRunOcr: tools.ocrmypdfPath !== null && tools.tesseractPath !== null && tools.tesseractLanguages.length > 0,
       maxFileSizeBytes: MAX_PDF_FILE_SIZE_BYTES,
     };
   });
@@ -614,15 +700,13 @@ function createMainWindow(): BrowserWindow {
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    const allowed =
-      (DEV_SERVER_URL !== undefined && url.startsWith(DEV_SERVER_URL)) || url.startsWith(RENDERER_INDEX_URL);
-    if (!allowed) event.preventDefault();
+    if (!isRendererUrl(url)) event.preventDefault();
   });
 
   if (DEV_SERVER_URL !== undefined) {
     void win.loadURL(DEV_SERVER_URL);
   } else {
-    void win.loadFile(RENDERER_INDEX_PATH);
+    void win.loadURL(RENDERER_INDEX_URL);
   }
 
   win.on('closed', () => {
@@ -662,6 +746,7 @@ if (!app.requestSingleInstanceLock()) {
   void app.whenReady().then(() => {
     if (process.platform === 'win32') app.setAppUserModelId('com.pdfeditor.app');
     hardenSession();
+    registerAppProtocol();
     registerIpcHandlers();
     void getToolStatus(); // Varm cachen op i baggrunden.
     mainWindow = createMainWindow();

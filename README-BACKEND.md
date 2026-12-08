@@ -1,0 +1,73 @@
+# IPDF Studio – backend (Electron main, preload, IPC)
+
+## Native værktøjer
+
+Appen virker uden dem. Fletning og komprimering bruger så pdf-lib, og kryptering og OCR slås fra via `getCapabilities()`.
+
+| Værktøj | Bruges til | Krav | Windows | macOS | Linux (Debian/Ubuntu) |
+| --- | --- | --- | --- | --- | --- |
+| QPDF | Komprimering (low/medium/high), AES-256-kryptering | 11.7 eller nyere til kryptering | Installer fra github.com/qpdf/qpdf/releases | `brew install qpdf` | `apt install qpdf` |
+| OCRmyPDF | OCR | – | `pip install ocrmypdf` (kræver Python) | `brew install ocrmypdf` | `apt install ocrmypdf` |
+| Tesseract + sprogpakker | OCR-motor | Én pakke pr. valgt sprog | UB Mannheim-installer, vælg sprogene | `brew install tesseract tesseract-lang` | `apt install tesseract-ocr tesseract-ocr-dan tesseract-ocr-swe` |
+| Ghostscript | Bruges af OCRmyPDF | – | Installeren fra ghostscript.com | følger med `ocrmypdf` | følger med `ocrmypdf` |
+
+Main finder værktøjerne i disse mapper: `<resources>/bin`, `PATH`, `/opt/homebrew/bin`, `/usr/local/bin` og `/opt/local/bin`. På Windows søges der også i `Program Files\qpdf*\bin`, `Program Files\Tesseract-OCR` og `Program Files\gs\*\bin`. Samme mapper sendes med i `PATH` til børneprocesser, så OCRmyPDF kan finde Tesseract og Ghostscript, også når appen startes fra Finder. Værktøjerne findes én gang ved opstart, så appen skal genstartes efter en installation.
+
+## Ændringer i denne runde
+
+- **Gem og Gem som** skriver præcis de bytes, frontenden sender. Skrivningen sker til en midlertidig fil med `fsync` og bliver derefter omdøbt over den gamle. Fejler et trin, er den eksisterende fil urørt, og den midlertidige fil bliver fjernet. Filrettigheder bevares, og et symlink følges. Fil-dialogerne starter i den sidst brugte mappe.
+- **Progress ved alle udfald.** Alle fire operationer går gennem én fælles indgang (`handleOperation`). Også valideringsfejl og manglende værktøjer sender en `failed`-hændelse med samme `taskId` som resultatet. Før returnerede de uden progress.
+- **Komprimering.** På niveau medium genkomprimeres der nu på niveau 9 i stedet for 6, fordi niveau 6 gav en større fil end kilden. Fejler QPDF på en fil, bruges pdf-lib i stedet, og beskeden viser de faktiske størrelser før og efter.
+- **OCR.** Tesseract og dens installerede sprog bliver fundet, og `canRunOcr` kræver nu både OCRmyPDF og Tesseract. Mangler et valgt sprog, får brugeren en dansk fejl, der nævner sproget, før noget køres. Fejlen bliver også genkendt i OCRmyPDF's eget output.
+- **Renderer serveres fra `app://renderer/`** i stedet for `file://`, så pdf.js' fetch, module worker, cmaps, fonts og wasm samt CSP `'self'` opfører sig som i browseren. Der er beskyttelse mod sti-traversering, og IPC-afsender og navigation kontrolleres mod denne oprindelse.
+- Uændret: contextIsolation, sandbox, validering af IPC-input, at stier kun godkendes via dialog, at værktøjer startes uden shell, og at adgangskoder kun findes i en midlertidig argumentfil med rettighed 0600, som slettes igen.
+
+## Test
+
+Kør `npm run test:backend`. Testen bundler `src/main`, laver testfiler og kører main-handlerne med rigtige filer og de værktøjer, der er installeret. Electron er en testdobbelt (`tests/backend/electron-stub.cjs`), som styrer dialogsvar og fanger IPC og progress.
+
+### Verificeret med rigtige filer og rigtige værktøjer (QPDF 11.9, Tesseract 5.3, Linux)
+
+| Område | Resultat |
+| --- | --- |
+| Åbn | Annullering, ikke-PDF, fil over 1 GB (afvist uden at blive læst), manglende fil, gyldig fil med præcise bytes. Ved flere filer rapporteres de ugyldige enkeltvis. |
+| Gem og Gem som | Ikke-godkendt sti afvises. Præcise bytes skrives. Ikke-PDF-data afvises. Simuleret diskfejl bevarer den gamle fil og efterlader ingen midlertidig fil. Gem som returnerer den faktiske sti og tilføjer `.pdf`. Den nye sti godkendes. Rettigheder bevares. |
+| Flet | Rækkefølgen C, B, A bevares og er kontrolleret med tekstudtræk. Sti uden godkendelse afvises. Valideringsfejl giver `failed`-progress. |
+| Komprimer | Billedtung PDF på 2,6 MB: low 2 720 730 B, medium 2 708 946 B, high 78 609 B. Uden QPDF bruges pdf-lib. En beskadiget PDF giver en fejl uden crash. |
+| Kryptér | Filen kan ikke åbnes uden kode eller med forkert kode. Den åbner med brugerkoden, AES-256 R6. Ejerkoden genkendes. Alle rettigheder i `PdfPermissions` er kontrolleret med `qpdf --show-encryption`, og pdf.js åbner kun med den korrekte kode. Tom brugerkode giver en fil, der kan åbnes, men med låste rettigheder. Adgangskoder optræder ikke i logs. Linjeskift i en kode afvises. |
+| OCR | Manglende sprog giver en forståelig fejl og `failed`-progress. |
+| Generelt | `taskId` bevares i resultat og progress. Midlertidige mapper ryddes efter både succes og fejl. Ikke-betroede afsendere og iframes afvises. `app://` serverer index.html og afviser traversering og fremmede værter. |
+
+### Rigtig frontend og rigtig main-kode i Chromium (Electron-transporten er en testdobbelt)
+
+Frontendens produktionskode blev bundlet og kørt i Chromium. `window.electronAPI` sendte kaldene videre til de rigtige main-handlere via Playwright, og dialogerne var styret af testen. Alle 23 kontroller bestod:
+
+- **Rediger og Gem som.** Åbn A.pdf, tegn en annotation, rotér side 2, slet side 3 og vælg Gem som. Den genåbnede fil har 2 sider, side 2 er roteret 90°, og annotationen er med (21 → 34 tegneoperationer). Originalfilen er urørt.
+- **Bortredigering.** Bortredigér CPR-linjen og gem. Hverken tekstudtræk eller de rå bytes indeholder CPR-nummeret. Det bekræfter, at backenden skriver frontendens eksporterede bytes og ikke originalen.
+- **Beskyttelse.** Beskyt dokumentet og vælg Gem (via dialog), rotér side 1 og gem igen uden dialog. Den seneste fil kræver stadig kode, er AES-256 og indeholder rotationen.
+- **Faneskift.** Komprimering i fane A med 2,5 sekunders kunstig forsinkelse, mens fane B er aktiv. Der er ét `taskId` hele vejen (queued → reading → done). Fane B er urørt, og fane A fik resultatet.
+- **Konsol.** Ingen fejl i browserkonsollen.
+
+Testen bruger Playwright og et midlertidigt zustand-shim, fordi pakkerne ikke kunne installeres i agent-miljøet, og ligger derfor ikke i repoet.
+
+### Kun testet med testdobbelt
+
+- **OCR-succes.** OCRmyPDF var ikke installeret, så en testdobbelt med samme kommandolinje brugte rigtig `pdftoppm`, `tesseract` og `qpdf`. Den scannede side blev søgbar ("INVOICE NUMBER 4711"), og sprog og deskew blev videregivet korrekt. Selve OCRmyPDF er altså ikke kørt.
+
+## Mangler (blokeret i agent-miljøet)
+
+Miljøet har ingen netadgang til `npm install`, så Electron og byggeværktøjerne kunne ikke installeres, og hverken OCRmyPDF eller Ghostscript kunne installeres. Kør følgende på en udviklermaskine:
+
+1. Byg: `npm install && npm run typecheck && npm run build:web && npm run build`.
+2. Electron: `npm run dev:electron`, derefter `npm run build && npm run preview`. Kontrollér at:
+   - renderer indlæses fra `app://renderer/index.html` med tekstlag og miniaturer,
+   - pdf.js-workeren starter,
+   - native Åbn, Gem og Gem som virker, inklusive annullering.
+3. OCR med rigtig OCRmyPDF: installér `ocrmypdf` og den danske sprogpakke (`tesseract-ocr-dan`). Kør derefter Scan og OCR på en scannet side med Dansk og "Ret skæve scanninger op". Kontrollér, at teksten kan søges med Ctrl+F i en anden PDF-læser. `npm run test:backend` kører OCR-succestesten automatisk, når OCRmyPDF, Tesseract og `pdftoppm` er installeret.
+4. De byggede installationsfiler: åbn en fil og vælg Gem som i `.exe` og `.dmg` fra GitHub Actions. Det kræver, at `package-lock.json` er committet.
+
+## Kendte begrænsninger
+
+- Fletning bruger rækkefølgen fra fil-dialogen. Brugeren kan endnu ikke ændre rækkefølgen i UI'et.
+- OCR kører med `--skip-text`, så sider, der allerede har tekst, springes over.
+- Krypterede kildefiler kan ikke åbnes, fordi frontenden endnu ikke har en dialog til adgangskode.

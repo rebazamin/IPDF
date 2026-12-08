@@ -12,7 +12,7 @@
  */
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { CompressionLevel, PdfPermissions } from '../shared/types';
@@ -27,9 +27,14 @@ export interface ToolRunResult {
 
 export interface ToolStatus {
   qpdfPath: string | null;
+  qpdfVersion: string | null;
   /** QPDF ≥ 11.7 kræves til kryptering (--user-password=/--owner-password=). */
   qpdfSupportsEncryption: boolean;
   ocrmypdfPath: string | null;
+  ocrmypdfVersion: string | null;
+  tesseractPath: string | null;
+  /** Installerede Tesseract-sprogpakker (fx 'dan', 'eng'). */
+  tesseractLanguages: readonly string[];
 }
 
 const OUTPUT_TAIL_LIMIT = 16_000;
@@ -52,6 +57,7 @@ export function runTool(file: string, args: readonly string[], timeoutMs: number
       windowsHide: true,
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: toolEnvironment(),
     });
 
     const timer = setTimeout(() => {
@@ -83,6 +89,38 @@ async function isExecutable(filePath: string): Promise<boolean> {
   }
 }
 
+/** Mapper med versionsnummer i navnet, fx "C:\\Program Files\\qpdf 11.9.0\\bin". */
+let windowsToolDirs: string[] = [];
+
+async function discoverWindowsToolDirs(): Promise<string[]> {
+  if (process.platform !== 'win32') return [];
+  const roots = [process.env['ProgramFiles'], process.env['ProgramFiles(x86)'], process.env['LOCALAPPDATA']].filter(
+    (dir): dir is string => typeof dir === 'string' && dir.length > 0,
+  );
+  const dirs: string[] = [];
+  for (const root of roots) {
+    let entries: string[];
+    try {
+      entries = await readdir(root);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const lower = entry.toLowerCase();
+      if (lower.startsWith('qpdf')) dirs.push(join(root, entry, 'bin'));
+      if (lower.startsWith('tesseract-ocr')) dirs.push(join(root, entry));
+      if (lower === 'gs') {
+        try {
+          for (const version of await readdir(join(root, entry))) dirs.push(join(root, entry, version, 'bin'));
+        } catch {
+          // Ignorér ulæselige mapper.
+        }
+      }
+    }
+  }
+  return dirs;
+}
+
 function searchDirectories(): string[] {
   const dirs: string[] = [];
   if (typeof process.resourcesPath === 'string' && process.resourcesPath.length > 0) {
@@ -91,15 +129,23 @@ function searchDirectories(): string[] {
   const pathVar = process.env['PATH'] ?? process.env['Path'] ?? '';
   dirs.push(...pathVar.split(delimiter).filter((dir) => dir.length > 0));
   if (process.platform === 'darwin') {
+    // Apps startet fra Finder arver en kort PATH uden Homebrew/MacPorts.
     dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin');
   }
-  if (process.platform === 'win32') {
-    const programFiles = process.env['ProgramFiles'];
-    if (programFiles !== undefined) {
-      dirs.push(join(programFiles, 'qpdf', 'bin'));
-    }
-  }
+  dirs.push(...windowsToolDirs);
   return [...new Set(dirs)];
+}
+
+/**
+ * Miljø til børneprocesser. OCRmyPDF starter selv Tesseract og Ghostscript via
+ * PATH, så de ekstra søgemapper skal med – ellers fejler OCR i en app startet
+ * fra Finder, selv om værktøjerne er installeret med Homebrew.
+ */
+function toolEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const key = process.platform === 'win32' ? (Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'Path') : 'PATH';
+  env[key] = searchDirectories().join(delimiter);
+  return env;
 }
 
 async function findExecutable(name: string): Promise<string | null> {
@@ -118,28 +164,63 @@ function parseVersion(output: string): [number, number] | null {
   return [Number(match[1]), Number(match[2])];
 }
 
+function versionString(output: string): string | null {
+  return /(\d+\.\d+(?:\.\d+)?)/.exec(output)?.[1] ?? null;
+}
+
 let cachedStatus: Promise<ToolStatus> | null = null;
 
 async function detectTools(): Promise<ToolStatus> {
-  const [qpdfPath, ocrmypdfPath] = await Promise.all([findExecutable('qpdf'), findExecutable('ocrmypdf')]);
+  windowsToolDirs = await discoverWindowsToolDirs();
+  const [qpdfPath, ocrmypdfPath, tesseractPath] = await Promise.all([
+    findExecutable('qpdf'),
+    findExecutable('ocrmypdf'),
+    findExecutable('tesseract'),
+  ]);
 
+  let qpdfVersion: string | null = null;
   let qpdfSupportsEncryption = false;
+  let verifiedQpdf: string | null = null;
   if (qpdfPath !== null) {
     const result = await runTool(qpdfPath, ['--version'], 10_000);
     const version = parseVersion(result.stdout);
-    if (version !== null) {
+    if (result.exitCode === 0 && version !== null) {
+      verifiedQpdf = qpdfPath;
+      qpdfVersion = versionString(result.stdout);
       const [major, minor] = version;
       qpdfSupportsEncryption = major > 11 || (major === 11 && minor >= 7);
     }
   }
 
-  let verifiedOcr: string | null = null;
-  if (ocrmypdfPath !== null) {
-    const result = await runTool(ocrmypdfPath, ['--version'], 20_000);
-    if (result.exitCode === 0) verifiedOcr = ocrmypdfPath;
+  let tesseractLanguages: string[] = [];
+  let verifiedTesseract: string | null = null;
+  if (tesseractPath !== null) {
+    const result = await runTool(tesseractPath, ['--list-langs'], 20_000);
+    // Tesseract skriver listen til stdout (nyere) eller stderr (ældre versioner).
+    const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/).map((line) => line.trim());
+    tesseractLanguages = lines.filter((line) => /^[a-z]{3}(_[a-z]+)*$/i.test(line) && line !== 'osd');
+    if (result.spawnError === null && tesseractLanguages.length > 0) verifiedTesseract = tesseractPath;
   }
 
-  return { qpdfPath, qpdfSupportsEncryption, ocrmypdfPath: verifiedOcr };
+  let ocrmypdfVersion: string | null = null;
+  let verifiedOcr: string | null = null;
+  if (ocrmypdfPath !== null) {
+    const result = await runTool(ocrmypdfPath, ['--version'], 30_000);
+    if (result.exitCode === 0) {
+      verifiedOcr = ocrmypdfPath;
+      ocrmypdfVersion = versionString(result.stdout);
+    }
+  }
+
+  return {
+    qpdfPath: verifiedQpdf,
+    qpdfVersion,
+    qpdfSupportsEncryption,
+    ocrmypdfPath: verifiedOcr,
+    ocrmypdfVersion,
+    tesseractPath: verifiedTesseract,
+    tesseractLanguages,
+  };
 }
 
 export function getToolStatus(): Promise<ToolStatus> {
@@ -188,10 +269,13 @@ export async function compressWithQpdf(
   outputPath: string,
   level: CompressionLevel,
 ): Promise<void> {
+  // low:    object streams + fjern ubrugte ressourcer (tabsfrit, hurtigt)
+  // medium: + genkomprimér alle Flate-streams på niveau 9 (tabsfrit). Niveau 6
+  //         kan give STØRRE filer end kilden, hvis den allerede er komprimeret hårdt.
+  // high:   + optimér billeder (kan konvertere til JPEG – tabsgivende)
   const args: string[] = ['--object-streams=generate', '--remove-unreferenced-resources=yes'];
   if (level === 'medium' || level === 'high') {
-    args.push('--compress-streams=y', '--recompress-flate');
-    args.push(`--compression-level=${level === 'high' ? '9' : '6'}`);
+    args.push('--compress-streams=y', '--recompress-flate', '--compression-level=9');
   }
   if (level === 'high') args.push('--optimize-images');
   args.push('--', inputPath, outputPath);
@@ -259,6 +343,38 @@ const OCR_EXIT_MESSAGES: Readonly<Record<number, string>> = {
   8: 'PDF-filen er krypteret og skal låses op først.',
 };
 
+const LANGUAGE_NAMES: Readonly<Record<string, string>> = {
+  dan: 'dansk',
+  eng: 'engelsk',
+  swe: 'svensk',
+  nor: 'norsk',
+  deu: 'tysk',
+  fra: 'fransk',
+  spa: 'spansk',
+  ita: 'italiensk',
+  nld: 'hollandsk',
+  pol: 'polsk',
+  ara: 'arabisk',
+  ckb: 'kurdisk (sorani)',
+  kmr: 'kurdisk (kurmanji)',
+};
+
+function describeLanguages(codes: readonly string[]): string {
+  return codes.map((code) => `${LANGUAGE_NAMES[code] ?? code} (${code})`).join(', ');
+}
+
+/** Returnerer de valgte sprog, som Tesseract ikke har installeret. */
+export function missingOcrLanguages(requested: readonly string[], installed: readonly string[]): string[] {
+  return requested.filter((code) => !installed.includes(code));
+}
+
+export function missingLanguageMessage(missing: readonly string[]): string {
+  return (
+    `Sprogpakken til ${describeLanguages(missing)} er ikke installeret i Tesseract. ` +
+    'Installér pakken (fx "tesseract-ocr-dan" eller "brew install tesseract-lang") eller fravælg sproget.'
+  );
+}
+
 export async function ocrWithOcrmypdf(
   ocrmypdfPath: string,
   inputPath: string,
@@ -272,6 +388,13 @@ export async function ocrWithOcrmypdf(
 
   const result = await runTool(ocrmypdfPath, args, OCR_TIMEOUT_MS);
   if (result.exitCode === 0) return;
+
+  // OCRmyPDF navngiver selv de manglende sprog, hvis listen ændrede sig efter opstart.
+  const languageError = /language data for the following requested languages:\s*([\w+, ]+)/i.exec(result.stderr);
+  if (languageError?.[1] !== undefined) {
+    const missing = languageError[1].split(/[\s,+]+/).filter((code) => code.length > 0);
+    throw new ToolError(missingLanguageMessage(missing));
+  }
   const known = result.exitCode !== null ? OCR_EXIT_MESSAGES[result.exitCode] : undefined;
   throw new ToolError(known ?? describeFailure('OCRmyPDF', result));
 }
