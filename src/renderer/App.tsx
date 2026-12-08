@@ -1,72 +1,377 @@
 /**
- * Midlertidig bootstrap-skærm til at teste broen mellem renderer og main.
- * Gemini erstatter denne komponent med det rigtige layout.
+ * IPDF Studio – hovedlayout.
+ *
+ * Al tilstand ligger i useStudioSession() og sendes ned som props, så den kan
+ * erstattes af Zustand-storen i src/renderer/store uden at røre komponenterne.
+ * Render-enginen (pdfjs) kobles på via CanvasArea.renderPage og
+ * ThumbnailSidebar.renderThumbnail.
  */
-import { useEffect, useState } from 'react';
-import type { EngineCapabilities, OpenedPdfFile } from '../shared/types';
-import { getPdfApi, isElectron } from './platform/pdf-api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ToolType } from '../shared/types';
+import { CanvasArea } from './components/CanvasArea';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { FloatingDock } from './components/FloatingDock';
+import { ProgressOverlay } from './components/ProgressOverlay';
+import { ProtectDialog } from './components/ProtectDialog';
+import { StatusBar } from './components/StatusBar';
+import {
+  DOCK_TOOLS,
+  dockToolLabel,
+  getToolAvailability,
+  PRO_TOOLS,
+  WORKSPACES,
+  type AvailabilityContext,
+  type ProTool,
+  type StudioCommand,
+  type WorkspaceId,
+} from './components/studio-catalog';
+import { ThumbnailSidebar } from './components/ThumbnailSidebar';
+import { ToolPanel } from './components/ToolPanel';
+import { TopBar, type Theme } from './components/TopBar';
+import { useStudioSession } from './components/useStudioSession';
+import { WorkspaceRail } from './components/WorkspaceRail';
+import { isElectron } from './platform/pdf-api';
+
+const THEME_STORAGE_KEY = 'ipdf-studio-theme';
+
+function readStoredTheme(): Theme {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === 'light' || stored === 'dark') return stored;
+  } catch {
+    // localStorage kan være utilgængelig – brug standard.
+  }
+  return 'dark';
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+}
+
+const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.userAgent);
+const MOD = isMac ? '⌘' : 'Ctrl+';
 
 export default function App(): React.JSX.Element {
-  const [capabilities, setCapabilities] = useState<EngineCapabilities | null>(null);
-  const [file, setFile] = useState<OpenedPdfFile | null>(null);
-  const [status, setStatus] = useState<string>('Klar');
+  const session = useStudioSession();
+  const {
+    documents,
+    activeDocument,
+    activeTool,
+    setActiveTool,
+    capabilities,
+    notify,
+  } = session;
+
+  const isDesktop = isElectron();
+  const [theme, setTheme] = useState<Theme>(readStoredTheme);
+  const [workspace, setWorkspace] = useState<WorkspaceId>('pages');
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [showThumbnails, setShowThumbnails] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [protectOpen, setProtectOpen] = useState(false);
+  const [activeProToolId, setActiveProToolId] = useState<string | null>(null);
+
+  /* ---------------- Tema ---------------- */
 
   useEffect(() => {
-    const api = getPdfApi();
-    void api.getCapabilities().then(setCapabilities);
-    return api.onProgress((event) => setStatus(`${event.message} (${event.percent} %)`));
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    document.documentElement.style.colorScheme = theme;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignorér – temaet gælder stadig i denne session.
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => setTheme((current) => (current === 'dark' ? 'light' : 'dark')), []);
+
+  /* ---------------- Kommandoer ---------------- */
+
+  const hasDocument = activeDocument !== null;
+  const availability: AvailabilityContext = {
+    hasDocument,
+    canEncrypt: capabilities?.canEncrypt ?? false,
+    canRunOcr: capabilities?.canRunOcr ?? false,
+    isDesktop,
+  };
+
+  const selectTool = useCallback(
+    (tool: ToolType) => {
+      setActiveTool(tool);
+      setActiveProToolId(null);
+    },
+    [setActiveTool],
+  );
+
+  const runCommand = useCallback(
+    (command: StudioCommand): void => {
+      const activePage = activeDocument?.state.activePage ?? 1;
+      switch (command) {
+        case 'open':
+          void session.openFromDialog();
+          break;
+        case 'save':
+          void session.save(false);
+          break;
+        case 'saveAs':
+          void session.save(true);
+          break;
+        case 'close':
+          if (activeDocument !== null) session.closeDocument(activeDocument.state.id);
+          break;
+        case 'merge':
+          void session.mergeFiles();
+          break;
+        case 'compress':
+          void session.compressActive();
+          break;
+        case 'ocr':
+          void session.runOcrOnActive();
+          break;
+        case 'protect':
+          setProtectOpen(true);
+          break;
+        case 'showThumbnails':
+          setShowThumbnails(true);
+          break;
+        case 'rotatePage':
+          session.rotatePage(activePage);
+          break;
+        case 'deletePage':
+          session.togglePageDeleted(activePage);
+          break;
+        case 'toggleTheme':
+          toggleTheme();
+          break;
+      }
+    },
+    [activeDocument, session, toggleTheme],
+  );
+
+  const runProTool = useCallback(
+    (tool: ProTool): void => {
+      const state = getToolAvailability(tool, availability);
+      if (!state.enabled) {
+        if (state.reason !== null) notify('info', `${tool.label}: ${state.reason}`);
+        return;
+      }
+      if (tool.action.kind === 'tool') {
+        setActiveTool(tool.action.tool);
+        setActiveProToolId(tool.id);
+      } else if (tool.action.kind === 'command') {
+        runCommand(tool.action.command);
+      }
+    },
+    // availability er afledt af værdierne herunder.
+    [availability.hasDocument, availability.canEncrypt, availability.canRunOcr, availability.isDesktop, notify, runCommand, setActiveTool],
+  );
+
+  const selectWorkspace = useCallback(
+    (id: WorkspaceId) => {
+      if (id === workspace) {
+        setPanelOpen((open) => !open);
+      } else {
+        setWorkspace(id);
+        setPanelOpen(true);
+      }
+    },
+    [workspace],
+  );
+
+  /* ---------------- Kommandopalet ---------------- */
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const fileCommands: PaletteCommand[] = [
+      { id: 'cmd-open', label: 'Åbn PDF…', group: 'Fil', icon: 'folderOpen', keywords: ['åbn', 'open'], enabled: true, reason: null, shortcut: `${MOD}O`, run: () => runCommand('open') },
+      { id: 'cmd-save', label: 'Gem', group: 'Fil', icon: 'save', keywords: ['gem', 'save'], enabled: hasDocument, reason: hasDocument ? null : 'Åbn en PDF først.', shortcut: `${MOD}S`, run: () => runCommand('save') },
+      { id: 'cmd-save-as', label: 'Gem som…', group: 'Fil', icon: 'saveAs', keywords: ['gem som', 'eksport'], enabled: hasDocument, reason: hasDocument ? null : 'Åbn en PDF først.', shortcut: `⇧${MOD}S`, run: () => runCommand('saveAs') },
+      { id: 'cmd-close', label: 'Luk dokument', group: 'Fil', icon: 'close', keywords: ['luk'], enabled: hasDocument, reason: hasDocument ? null : 'Intet dokument er åbent.', run: () => runCommand('close') },
+      { id: 'cmd-theme', label: theme === 'dark' ? 'Skift til lyst tema' : 'Skift til mørkt tema', group: 'Visning', icon: theme === 'dark' ? 'sun' : 'moon', keywords: ['tema', 'mørk', 'lys'], enabled: true, reason: null, run: () => runCommand('toggleTheme') },
+    ];
+
+    const workspaceLabel = (id: WorkspaceId): string => WORKSPACES.find((entry) => entry.id === id)?.label ?? '';
+    const proCommands: PaletteCommand[] = PRO_TOOLS.map((tool) => {
+      const state = getToolAvailability(tool, { hasDocument, canEncrypt: availability.canEncrypt, canRunOcr: availability.canRunOcr, isDesktop });
+      return {
+        id: `pro-${tool.id}`,
+        label: tool.label,
+        group: workspaceLabel(tool.workspace),
+        icon: tool.icon,
+        keywords: [tool.description, ...tool.keywords],
+        enabled: state.enabled,
+        reason: state.reason,
+        run: () => {
+          setWorkspace(tool.workspace);
+          setPanelOpen(true);
+          runProTool(tool);
+        },
+      };
+    });
+
+    const dockCommands: PaletteCommand[] = DOCK_TOOLS.map((entry) => ({
+      id: `dock-${entry.tool}`,
+      label: `Værktøj: ${entry.label}`,
+      group: 'Værktøjer',
+      icon: entry.icon,
+      keywords: [entry.tool],
+      enabled: hasDocument,
+      reason: hasDocument ? null : 'Åbn en PDF først.',
+      shortcut: entry.shortcut,
+      run: () => selectTool(entry.tool),
+    }));
+
+    return [...fileCommands, ...proCommands, ...dockCommands];
+  }, [availability.canEncrypt, availability.canRunOcr, hasDocument, isDesktop, runCommand, runProTool, selectTool, theme]);
+
+  /* ---------------- Tastaturgenveje ---------------- */
+
+  const shortcutState = useRef({ runCommand, selectTool, stepZoom: session.stepZoom, hasDocument, blocked: false });
+  shortcutState.current = {
+    runCommand,
+    selectTool,
+    stepZoom: session.stepZoom,
+    hasDocument,
+    blocked: paletteOpen || protectOpen,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const state = shortcutState.current;
+      const mod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+
+      if (mod && key === 'k') {
+        event.preventDefault();
+        setPaletteOpen((open) => !open);
+        return;
+      }
+      if (state.blocked) return;
+
+      if (mod) {
+        if (key === 'o') {
+          event.preventDefault();
+          state.runCommand('open');
+        } else if (key === 's' && state.hasDocument) {
+          event.preventDefault();
+          state.runCommand(event.shiftKey ? 'saveAs' : 'save');
+        } else if ((key === '=' || key === '+') && state.hasDocument) {
+          event.preventDefault();
+          state.stepZoom(1);
+        } else if (key === '-' && state.hasDocument) {
+          event.preventDefault();
+          state.stepZoom(-1);
+        }
+        return;
+      }
+
+      if (event.altKey || isTypingTarget(event.target) || !state.hasDocument) return;
+      const dockTool = DOCK_TOOLS.find((entry) => entry.shortcut.toLowerCase() === key);
+      if (dockTool !== undefined) {
+        event.preventDefault();
+        state.selectTool(dockTool.tool);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const openPdf = async (): Promise<void> => {
-    const result = await getPdfApi().openFileDialog();
-    if (result.status === 'opened') {
-      setFile(result.file);
-      setStatus(`Åbnede ${result.file.fileName}`);
-    } else if (result.status === 'error') {
-      setStatus(result.message);
-    }
-  };
+  /* ---------------- Layout ---------------- */
 
-  const compressPdf = async (): Promise<void> => {
-    if (file === null) return;
-    const result = await getPdfApi().compressPdf({
-      source: { kind: 'buffer', fileName: file.fileName, data: file.data },
-      level: 'medium',
-    });
-    setStatus(result.message);
-  };
+  const docState = activeDocument?.state ?? null;
 
   return (
-    <main className="flex h-full flex-col items-center justify-center gap-6 text-slate-100">
-      <h1 className="text-2xl font-semibold">PDF Editor – backend-test</h1>
-      <p className="text-sm text-slate-400">
-        Kører i: {isElectron() ? 'Electron (desktop)' : 'Browser-preview'}
-        {capabilities !== null &&
-          ` · QPDF: ${capabilities.qpdf ? 'ja' : 'nej'} · OCR: ${capabilities.ocr ? 'ja' : 'nej'}`}
-      </p>
-      <div className="flex gap-3">
-        <button
-          type="button"
-          onClick={() => void openPdf()}
-          className="rounded-md bg-blue-600 px-4 py-2 font-medium hover:bg-blue-500"
+    <div className="flex h-full flex-col bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100">
+      <TopBar
+        tabs={documents.map((doc) => ({ id: doc.state.id, fileName: doc.state.fileName, isDirty: doc.state.isDirty }))}
+        activeTabId={session.activeDocumentId}
+        theme={theme}
+        shortcutModifier={MOD}
+        onSelectTab={session.setActiveDocumentId}
+        onCloseTab={session.closeDocument}
+        onOpen={() => runCommand('open')}
+        onSave={() => runCommand('save')}
+        onSaveAs={() => runCommand('saveAs')}
+        onCloseActive={() => runCommand('close')}
+        onToggleTheme={toggleTheme}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
+
+      <div className="flex min-h-0 flex-1">
+        <WorkspaceRail activeWorkspace={workspace} panelOpen={panelOpen} onSelectWorkspace={selectWorkspace} />
+
+        {panelOpen && (
+          <ToolPanel
+            workspace={workspace}
+            availability={availability}
+            activeToolId={activeProToolId}
+            onRunTool={runProTool}
+            onClose={() => setPanelOpen(false)}
+          />
+        )}
+
+        {activeDocument !== null && showThumbnails && (
+          <ThumbnailSidebar
+            pages={activeDocument.state.pages}
+            pageSizes={activeDocument.pageSizes}
+            activePage={activeDocument.state.activePage}
+            onSelectPage={session.setActivePage}
+            onRotatePage={session.rotatePage}
+            onToggleDeletePage={session.togglePageDeleted}
+          />
+        )}
+
+        <CanvasArea
+          document={
+            activeDocument === null
+              ? null
+              : {
+                  id: activeDocument.state.id,
+                  fileName: activeDocument.state.fileName,
+                  pages: activeDocument.state.pages,
+                  pageSizes: activeDocument.pageSizes,
+                  zoom: activeDocument.state.zoom,
+                  activePage: activeDocument.state.activePage,
+                }
+          }
+          activeTool={activeTool}
+          isDesktop={isDesktop}
+          onOpen={() => runCommand('open')}
+          onDropFiles={(files) => void session.openDroppedFiles(files)}
+          onSelectPage={session.setActivePage}
+          onFitZoom={session.setZoom}
         >
-          Åbn PDF
-        </button>
-        <button
-          type="button"
-          disabled={file === null}
-          onClick={() => void compressPdf()}
-          className="rounded-md bg-slate-700 px-4 py-2 font-medium hover:bg-slate-600 disabled:opacity-40"
-        >
-          Test komprimering
-        </button>
+          {activeDocument !== null && (
+            <FloatingDock
+              activeTool={activeTool}
+              disabled={false}
+              onSelectTool={selectTool}
+              shortcutModifier={MOD}
+            />
+          )}
+        </CanvasArea>
       </div>
-      {file !== null && (
-        <p className="text-sm">
-          {file.fileName} · {(file.sizeBytes / 1024).toFixed(1)} KB
-        </p>
-      )}
-      <p className="text-xs text-slate-500">{status}</p>
-    </main>
+
+      <StatusBar
+        isDesktop={isDesktop}
+        activeToolLabel={dockToolLabel(activeTool)}
+        page={docState !== null ? { current: docState.activePage, total: docState.totalPages } : null}
+        zoom={docState?.zoom ?? null}
+        onPageChange={session.setActivePage}
+        onZoomChange={session.setZoom}
+        onZoomStep={session.stepZoom}
+      />
+
+      <CommandPalette open={paletteOpen} commands={paletteCommands} onClose={() => setPaletteOpen(false)} />
+
+      <ProtectDialog
+        open={protectOpen}
+        fileName={docState?.fileName ?? ''}
+        onCancel={() => setProtectOpen(false)}
+        onSubmit={session.protectActive}
+      />
+
+      <ProgressOverlay tasks={session.tasks} toasts={session.toasts} onDismissToast={session.dismissToast} />
+    </div>
   );
 }
