@@ -22,6 +22,8 @@ interface CanvasAreaProps {
   onSelectPage: (pageNumber: number) => void;
   /** Kaldes én gang pr. nyt dokument med en zoom, der passer til lærredets bredde. */
   onFitZoom?: (zoom: number) => void;
+  showGrid: boolean;
+  showRulers: boolean;
   /** Kobles på pdfjs-render-enginen (canvas + annotationslag). */
   renderPage?: (pageNumber: number, widthPx: number, heightPx: number) => ReactNode;
   /** Svævende elementer (dock m.m.) lægges oven på lærredet. */
@@ -30,6 +32,69 @@ interface CanvasAreaProps {
 
 /** 1 PDF-punkt = 96/72 CSS-pixel ved 100 % zoom. */
 const PT_TO_PX = 96 / 72;
+/** 1 cm = 72 / 2,54 PDF-punkter. */
+const CM_TO_PT = 72 / 2.54;
+
+const RULER_SIZE = 16;
+
+/** Linealer i centimeter langs sidens top og venstre kant (uden for siden). */
+function PageRulers({ widthPx, heightPx, cmPx }: { widthPx: number; heightPx: number; cmPx: number }): React.JSX.Element {
+  const ticks = (direction: 'right' | 'bottom'): string =>
+    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.9) 0 1px, transparent 1px ${cmPx}px), ` +
+    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.45) 0 1px, transparent 1px ${cmPx / 2}px)`;
+  const labelEvery = cmPx < 18 ? 5 : cmPx < 30 ? 2 : 1;
+  const labels = (lengthPx: number): number[] =>
+    Array.from({ length: Math.floor(lengthPx / cmPx) + 1 }, (_, index) => index).filter(
+      (cm) => cm > 0 && cm % labelEvery === 0,
+    );
+  const rulerClass =
+    'pointer-events-none absolute overflow-hidden bg-slate-50 text-[9px] leading-none text-slate-500 dark:bg-slate-800 dark:text-slate-400';
+
+  return (
+    <>
+      <div
+        aria-hidden="true"
+        className={rulerClass}
+        style={{
+          left: 0,
+          top: -RULER_SIZE - 4,
+          width: widthPx,
+          height: RULER_SIZE,
+          backgroundImage: ticks('right'),
+          backgroundSize: `100% ${RULER_SIZE / 2}px, 100% ${RULER_SIZE / 4}px`,
+          backgroundRepeat: 'no-repeat',
+          backgroundPosition: 'bottom, bottom',
+        }}
+      >
+        {labels(widthPx).map((cm) => (
+          <span key={cm} className="absolute top-0.5" style={{ left: cm * cmPx + 2 }}>
+            {cm}
+          </span>
+        ))}
+      </div>
+      <div
+        aria-hidden="true"
+        className={rulerClass}
+        style={{
+          top: 0,
+          left: -RULER_SIZE - 4,
+          width: RULER_SIZE,
+          height: heightPx,
+          backgroundImage: ticks('bottom'),
+          backgroundSize: `${RULER_SIZE / 2}px 100%, ${RULER_SIZE / 4}px 100%`,
+          backgroundRepeat: 'no-repeat',
+          backgroundPosition: 'right, right',
+        }}
+      >
+        {labels(heightPx).map((cm) => (
+          <span key={cm} className="absolute left-0.5" style={{ top: cm * cmPx + 2 }}>
+            {cm}
+          </span>
+        ))}
+      </div>
+    </>
+  );
+}
 
 const TOOL_CURSOR: Readonly<Record<ToolType, string>> = {
   select: 'cursor-default',
@@ -51,6 +116,8 @@ export function CanvasArea({
   onDropFiles,
   onSelectPage,
   onFitZoom,
+  showGrid,
+  showRulers,
   renderPage,
   children,
 }: CanvasAreaProps): React.JSX.Element {
@@ -166,8 +233,9 @@ export function CanvasArea({
           className={cx('flex-1 overflow-auto', TOOL_CURSOR[activeTool])}
           tabIndex={-1}
         >
-          <div className="flex min-w-max flex-col items-center gap-6 px-10 pb-32 pt-8">
+          <div className={cx('flex min-w-max flex-col items-center px-10 pb-32', showRulers ? 'gap-10 pt-12' : 'gap-6 pt-8')}>
             {document.pages.map((page) => {
+              const cmPx = CM_TO_PT * PT_TO_PX * document.zoom;
               const size = document.pageSizes[page.pageNumber - 1] ?? { width: 595, height: 842 };
               const sideways = page.rotation === 90 || page.rotation === 270;
               const widthPx = Math.round((sideways ? size.height : size.width) * PT_TO_PX * document.zoom);
@@ -181,28 +249,44 @@ export function CanvasArea({
                     if (element === null) pageRefs.current.delete(page.pageNumber);
                     else pageRefs.current.set(page.pageNumber, element);
                   }}
-                  onPointerDown={() => {
-                    observedPage.current = page.pageNumber;
-                    onSelectPage(page.pageNumber);
-                  }}
                   style={{ width: widthPx, height: heightPx }}
-                  className={cx(
-                    'relative shrink-0 scroll-mt-6 overflow-hidden bg-white shadow-md ring-1 transition-shadow',
-                    active ? 'ring-indigo-400/70 shadow-lg' : 'ring-slate-900/5',
-                  )}
+                  className={cx('relative shrink-0', showRulers ? 'scroll-mt-10' : 'scroll-mt-6')}
                 >
-                  {renderPage !== undefined ? (
-                    renderPage(page.pageNumber, widthPx, heightPx)
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center text-sm text-slate-300">
-                      Side {page.pageNumber}
-                    </div>
-                  )}
-                  {page.isDeleted && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-sm font-medium text-rose-600">
-                      Markeret til sletning
-                    </div>
-                  )}
+                  {showRulers && <PageRulers widthPx={widthPx} heightPx={heightPx} cmPx={cmPx} />}
+                  <div
+                    onPointerDown={() => {
+                      observedPage.current = page.pageNumber;
+                      onSelectPage(page.pageNumber);
+                    }}
+                    className={cx(
+                      'relative h-full w-full overflow-hidden bg-white shadow-md ring-1 transition-shadow',
+                      active ? 'shadow-lg ring-indigo-400/70' : 'ring-slate-900/5',
+                    )}
+                  >
+                    {renderPage !== undefined ? (
+                      renderPage(page.pageNumber, widthPx, heightPx)
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-sm text-slate-300">
+                        Side {page.pageNumber}
+                      </div>
+                    )}
+                    {showGrid && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0"
+                        style={{
+                          backgroundImage:
+                            'linear-gradient(to right, rgba(99,102,241,0.18) 1px, transparent 1px), linear-gradient(to bottom, rgba(99,102,241,0.18) 1px, transparent 1px)',
+                          backgroundSize: `${cmPx}px ${cmPx}px`,
+                        }}
+                      />
+                    )}
+                    {page.isDeleted && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-sm font-medium text-rose-600">
+                        Markeret til sletning
+                      </div>
+                    )}
+                  </div>
                 </div>
               );
             })}

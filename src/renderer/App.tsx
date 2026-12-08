@@ -7,7 +7,7 @@
  * ThumbnailSidebar.renderThumbnail.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ToolType } from '../shared/types';
+import { DEFAULT_OCR_LANGUAGES, type CompressionLevel, type ToolType } from '../shared/types';
 import { CanvasArea } from './components/CanvasArea';
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
 import { FloatingDock } from './components/FloatingDock';
@@ -26,6 +26,7 @@ import {
   type WorkspaceId,
 } from './components/studio-catalog';
 import { ThumbnailSidebar } from './components/ThumbnailSidebar';
+import { CompressOptions, OcrOptions, type OcrSettings } from './components/ToolOptions';
 import { ToolPanel } from './components/ToolPanel';
 import { TopBar, type Theme } from './components/TopBar';
 import { useStudioSession } from './components/useStudioSession';
@@ -71,6 +72,10 @@ export default function App(): React.JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [protectOpen, setProtectOpen] = useState(false);
   const [activeProToolId, setActiveProToolId] = useState<string | null>(null);
+  const [showGrid, setShowGrid] = useState(false);
+  const [showRulers, setShowRulers] = useState(false);
+  const [compressLevel, setCompressLevel] = useState<CompressionLevel>('medium');
+  const [ocrSettings, setOcrSettings] = useState<OcrSettings>({ languages: [...DEFAULT_OCR_LANGUAGES], deskew: true });
 
   /* ---------------- Tema ---------------- */
 
@@ -124,10 +129,16 @@ export default function App(): React.JSX.Element {
           void session.mergeFiles();
           break;
         case 'compress':
-          void session.compressActive();
+          void session.compressActive(compressLevel);
           break;
         case 'ocr':
-          void session.runOcrOnActive();
+          void session.runOcrOnActive(ocrSettings.languages, ocrSettings.deskew);
+          break;
+        case 'toggleGrid':
+          setShowGrid((value) => !value);
+          break;
+        case 'toggleRulers':
+          setShowRulers((value) => !value);
           break;
         case 'protect':
           setProtectOpen(true);
@@ -146,7 +157,7 @@ export default function App(): React.JSX.Element {
           break;
       }
     },
-    [activeDocument, session, toggleTheme],
+    [activeDocument, compressLevel, ocrSettings, session, toggleTheme],
   );
 
   const runProTool = useCallback(
@@ -305,6 +316,14 @@ export default function App(): React.JSX.Element {
             workspace={workspace}
             availability={availability}
             activeToolId={activeProToolId}
+            toggledToolIds={[...(showGrid ? ['grid'] : []), ...(showRulers ? ['rulers'] : [])]}
+            footer={
+              workspace === 'edit' ? (
+                <CompressOptions level={compressLevel} onChange={setCompressLevel} />
+              ) : workspace === 'security' ? (
+                <OcrOptions settings={ocrSettings} disabled={!availability.canRunOcr} onChange={setOcrSettings} />
+              ) : undefined
+            }
             onRunTool={runProTool}
             onClose={() => setPanelOpen(false)}
           />
@@ -340,6 +359,8 @@ export default function App(): React.JSX.Element {
           onDropFiles={(files) => void session.openDroppedFiles(files)}
           onSelectPage={session.setActivePage}
           onFitZoom={session.setZoom}
+          showGrid={showGrid}
+          showRulers={showRulers}
         >
           {activeDocument !== null && (
             <FloatingDock

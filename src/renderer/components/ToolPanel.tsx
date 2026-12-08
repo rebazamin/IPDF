@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Icon } from './Icon';
 import {
   cx,
@@ -13,12 +14,24 @@ interface ToolPanelProps {
   workspace: WorkspaceId;
   availability: AvailabilityContext;
   activeToolId: string | null;
+  /** Værktøjer der fungerer som til/fra (gitter, linealer) og pt. er slået til. */
+  toggledToolIds: readonly string[];
+  /** Indstillinger for arbejdsområdet, vist under listen. */
+  footer?: ReactNode;
   onRunTool: (tool: ProTool) => void;
   onClose: () => void;
 }
 
 /** Udklappeligt panel med værktøjerne i det valgte arbejdsområde. */
-export function ToolPanel({ workspace, availability, activeToolId, onRunTool, onClose }: ToolPanelProps): React.JSX.Element {
+export function ToolPanel({
+  workspace,
+  availability,
+  activeToolId,
+  toggledToolIds,
+  footer,
+  onRunTool,
+  onClose,
+}: ToolPanelProps): React.JSX.Element {
   const meta = WORKSPACES.find((entry) => entry.id === workspace);
   const tools = PRO_TOOLS.filter((entry) => entry.workspace === workspace);
 
@@ -45,7 +58,8 @@ export function ToolPanel({ workspace, availability, activeToolId, onRunTool, on
       <ul className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-3">
         {tools.map((tool) => {
           const state = getToolAvailability(tool, availability);
-          const active = tool.id === activeToolId;
+          const toggledOn = toggledToolIds.includes(tool.id);
+          const active = tool.id === activeToolId || toggledOn;
           return (
             <li key={tool.id}>
               <button
@@ -82,6 +96,11 @@ export function ToolPanel({ workspace, availability, activeToolId, onRunTool, on
                     >
                       {tool.label}
                     </span>
+                    {toggledOn && (
+                      <span className="rounded bg-emerald-100 px-1 text-[10px] font-semibold uppercase text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                        Til
+                      </span>
+                    )}
                     {state.planned && (
                       <span className="rounded bg-slate-100 px-1 text-[10px] font-medium uppercase text-slate-400 dark:bg-slate-800 dark:text-slate-500">
                         Snart
@@ -97,6 +116,7 @@ export function ToolPanel({ workspace, availability, activeToolId, onRunTool, on
           );
         })}
       </ul>
+      {footer}
     </aside>
   );
 }

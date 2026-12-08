@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { PDFDocument } from 'pdf-lib';
 import {
   DEFAULT_OCR_LANGUAGES,
+  type CompressionLevel,
   type EngineCapabilities,
   type OpenedPdfFile,
   type PageRotation,
@@ -349,17 +350,24 @@ export function useStudioSession() {
     );
   }, [addDocument, notify]);
 
-  const compressActive = useCallback(async (): Promise<void> => {
-    const source = activeSource();
-    if (source === null) return;
-    applyResultToActive(await getPdfApi().compressPdf({ source, level: 'medium' }));
-  }, [activeSource, applyResultToActive]);
+  const compressActive = useCallback(
+    async (level: CompressionLevel): Promise<void> => {
+      const source = activeSource();
+      if (source === null) return;
+      applyResultToActive(await getPdfApi().compressPdf({ source, level }));
+    },
+    [activeSource, applyResultToActive],
+  );
 
-  const runOcrOnActive = useCallback(async (): Promise<void> => {
-    const source = activeSource();
-    if (source === null) return;
-    applyResultToActive(await getPdfApi().runOcr({ source, languages: [...DEFAULT_OCR_LANGUAGES], deskew: true }));
-  }, [activeSource, applyResultToActive]);
+  const runOcrOnActive = useCallback(
+    async (languages: readonly string[], deskew: boolean): Promise<void> => {
+      const source = activeSource();
+      if (source === null) return;
+      const chosen = languages.length > 0 ? [...languages] : [...DEFAULT_OCR_LANGUAGES];
+      applyResultToActive(await getPdfApi().runOcr({ source, languages: chosen, deskew }));
+    },
+    [activeSource, applyResultToActive],
+  );
 
   const protectActive = useCallback(
     async (options: ProtectOptions): Promise<boolean> => {
