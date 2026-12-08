@@ -61,6 +61,7 @@ import {
   parseSaveFileRequest,
   ValidationError,
 } from './ipc-validation';
+import { runSmokeTest } from './smoke-test';
 
 /* ------------------------------------------------------------------ */
 /* Konfiguration                                                       */
@@ -750,6 +751,7 @@ if (!app.requestSingleInstanceLock()) {
     registerIpcHandlers();
     void getToolStatus(); // Varm cachen op i baggrunden.
     mainWindow = createMainWindow();
+    if (process.env['IPDF_SMOKE_TEST'] === '1') runSmokeTest(mainWindow);
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) mainWindow = createMainWindow();
