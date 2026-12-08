@@ -41,6 +41,14 @@ jobs:
         run: |
           if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
 
+      - name: Print package-lock.json (indtil den er committet)
+        if: hashFiles('package-lock.json') != ''
+        shell: bash
+        run: |
+          if ! git ls-files --error-unmatch package-lock.json >/dev/null 2>&1; then
+            echo "LOCKFILE-BEGIN"; gzip -9 -c package-lock.json | base64 -w 0; echo; echo "LOCKFILE-END"
+          fi
+
       - name: Upload package-lock.json
         uses: actions/upload-artifact@v4
         with:

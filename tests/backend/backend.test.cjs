@@ -141,7 +141,12 @@ const qpdf = (args) => spawnSync('qpdf', args, { encoding: 'utf8' });
   ok('OCR: manglende sprog/værktøj giver forståelig fejl + failed-progress', r.status === 'error' && r.errorCode === 'ENGINE_UNAVAILABLE' && r.taskId === 'ocr-x' && events.at(-1)?.stage === 'failed', r.message);
   if (caps.canRunOcr && HAS_SCAN) {
     const before = await text(read(F + 'scan.pdf'));
-    r = await call('pdf:ocr', { taskId: 'ocr-eng', languages: ['eng'], deskew: true, source: { kind: 'buffer', fileName: 'scan.pdf', data: read(F + 'scan.pdf') } });
+    // Dansk + engelsk med deskew (appens standard). Mangler dansk, prøves kun engelsk.
+    r = await call('pdf:ocr', { taskId: 'ocr-dan', languages: ['dan', 'eng'], deskew: true, source: { kind: 'buffer', fileName: 'scan.pdf', data: read(F + 'scan.pdf') } });
+    if (r.status === 'error' && /dansk/.test(r.message)) {
+      skip('OCR med dansk sprogpakke', r.message);
+      r = await call('pdf:ocr', { taskId: 'ocr-eng', languages: ['eng'], deskew: true, source: { kind: 'buffer', fileName: 'scan.pdf', data: read(F + 'scan.pdf') } });
+    }
     if (r.status === 'error' && /Sprogpakken/.test(r.message)) skip('OCR: scannet side bliver søgbar', r.message);
     else {
       const after = r.status === 'success' ? (await text(r.data)).join(' ') : '';
