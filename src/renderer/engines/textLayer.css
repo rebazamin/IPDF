@@ -1,0 +1,31 @@
+/* Scoped PDF.js text styles. setLayerDimensions and TextLayer supply the metrics. */
+.ipdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  --scale-round-x: 0.01px;
+  --scale-round-y: 0.01px;
+  --min-font-size: 1;
+}
+.ipdf-text-layer :is(span, br) {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0 0;
+}
+.ipdf-text-layer :is(span, br):not(.markedContent) {
+  font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height, 0px));
+  transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(calc(1 / var(--min-font-size)));
+}
+.ipdf-text-layer .markedContent {
+  display: contents;
+}
+.ipdf-text-layer ::selection {
+  background: rgb(70 110 255 / 35%);
+}

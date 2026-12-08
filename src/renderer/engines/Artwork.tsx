@@ -1,0 +1,72 @@
+import type { PdfAnnotation } from '../../shared/types';
+
+export function imageContent(a: PdfAnnotation): string {
+  if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=\s]+$/i.test(a.content ?? '')) {
+    throw new Error('Billedet skal være en PNG- eller JPEG-fil.');
+  }
+  return a.content!;
+}
+
+/** Coordinates are absolute, unrotated physical points for both preview and print. */
+export function Artwork({ a }: { a: PdfAnnotation }): React.JSX.Element {
+  const { x, y, width, height, color } = a;
+  const rect = { x, y, width, height };
+  const size = a.fontSize ?? 14;
+  switch (a.type) {
+    case 'redact':
+      return <rect {...rect} fill="#000" />;
+    case 'highlight':
+      return <rect {...rect} fill={color} />;
+    case 'form-text':
+    case 'text':
+      return (
+        <svg {...rect} overflow="hidden">
+          {a.type === 'form-text' && (
+            <rect
+              x={0.5}
+              y={0.5}
+              width={Math.max(0, width - 1)}
+              height={Math.max(0, height - 1)}
+              fill="white"
+              stroke={color}
+            />
+          )}
+          <text fill={color} fontSize={size} fontFamily={a.fontFamily ?? 'sans-serif'} xmlSpace="preserve">
+            {(a.content ?? '').split(/\r?\n/).map((line, i) => (
+              <tspan key={i} x={2} y={size * (1 + i * 1.2)}>
+                {line}
+              </tspan>
+            ))}
+          </text>
+        </svg>
+      );
+    case 'form-checkbox':
+      return (
+        <svg {...rect} viewBox="0 0 20 20" preserveAspectRatio="none">
+          <rect x="1" y="1" width="18" height="18" stroke={color} fill="white" />
+          {a.content === 'true' && <path d="M4 10 L8 14 L16 5" stroke={color} strokeWidth="2" fill="none" />}
+        </svg>
+      );
+    case 'signature':
+    case 'draw':
+      if (!a.content) {
+        const points = a.points ?? [];
+        return points.length === 1 && points[0] ? (
+          <circle cx={points[0].x} cy={points[0].y} r={a.strokeWidth / 2} fill={color} />
+        ) : (
+          <polyline
+            points={points.map((p) => p.x + ',' + p.y).join(' ')}
+            strokeWidth={a.strokeWidth}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            fill="none"
+            stroke={color}
+          />
+        );
+      }
+      // A signature may alternatively carry a scanned image.
+      return <image {...rect} href={imageContent(a)} preserveAspectRatio="none" />;
+    case 'image':
+      return <image {...rect} href={imageContent(a)} preserveAspectRatio="none" />;
+  }
+}
