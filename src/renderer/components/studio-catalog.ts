@@ -24,7 +24,9 @@ export type StudioCommand =
   | 'toggleRulers'
   | 'toggleSnap'
   | 'measure'
-  | 'calibrate';
+  | 'calibrate'
+  | 'createPdf'
+  | 'convert';
 
 /** Hvad et værktøj kræver for at kunne bruges. */
 export type ToolRequirement = 'document' | 'encrypt' | 'ocr';
@@ -73,9 +75,9 @@ export const PRO_TOOLS: readonly ProTool[] = [
   { id: 'compare', label: 'Sammenlign filer', description: 'Find forskelle mellem to versioner.', workspace: 'pages', icon: 'pages', action: planned, requires: ['document'], keywords: ['diff', 'forskel'] },
 
   // 2. Redigering
-  { id: 'edit-pdf', label: 'Rediger PDF', description: 'Tilføj og redigér tekst på siden.', workspace: 'edit', icon: 'text', action: tool('text'), requires: ['document'], keywords: ['tekst', 'rediger'] },
-  { id: 'create-pdf', label: 'Opret PDF', description: 'Start et nyt, tomt dokument.', workspace: 'edit', icon: 'file', action: planned, requires: [], keywords: ['ny', 'tom'] },
-  { id: 'convert-to-pdf', label: 'Konvertér til PDF', description: 'Lav PDF fra billeder og Office-filer.', workspace: 'edit', icon: 'upload', action: planned, requires: [], keywords: ['word', 'billede', 'konverter'] },
+  { id: 'edit-pdf', label: 'Rediger PDF', description: 'Klik på en tekst for at rette den, eller et tomt sted for ny tekst.', workspace: 'edit', icon: 'text', action: tool('text'), requires: ['document'], keywords: ['tekst', 'rediger'] },
+  { id: 'create-pdf', label: 'Opret PDF', description: 'Start et nyt, tomt dokument i valgfri størrelse.', workspace: 'edit', icon: 'file', action: cmd('createPdf'), requires: [], keywords: ['ny', 'tom', 'a4', 'a3', 'a1'] },
+  { id: 'convert-to-pdf', label: 'Konvertér til PDF', description: 'Lav PDF fra billeder og Word, Excel og PowerPoint.', workspace: 'edit', icon: 'upload', action: cmd('convert'), requires: [], keywords: ['word', 'excel', 'powerpoint', 'billede', 'jpg', 'png', 'konverter'] },
   { id: 'export-pdf', label: 'Eksportér PDF', description: 'Gem dokumentet et nyt sted.', workspace: 'edit', icon: 'saveAs', action: cmd('saveAs'), requires: ['document'], keywords: ['eksport', 'gem som'] },
   { id: 'compress', label: 'Komprimer PDF', description: 'Gør filen mindre.', workspace: 'edit', icon: 'compress', action: cmd('compress'), requires: ['document'], keywords: ['mindre', 'størrelse', 'optimer'] },
   { id: 'rich-media', label: 'Tilføj rich media', description: 'Indlejr billeder i dokumentet.', workspace: 'edit', icon: 'image', action: tool('image'), requires: ['document'], keywords: ['billede', 'medie'] },

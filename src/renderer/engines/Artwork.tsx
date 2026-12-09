@@ -1,4 +1,5 @@
 import type { PdfAnnotation } from '../../shared/types';
+import { baselineOffset, cssFamily, textPadding } from './fonts';
 
 export function imageContent(a: PdfAnnotation): string {
   if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=\s]+$/i.test(a.content ?? '')) {
@@ -31,9 +32,17 @@ export function Artwork({ a }: { a: PdfAnnotation }): React.JSX.Element {
               stroke={color}
             />
           )}
-          <text fill={color} fontSize={size} fontFamily={a.fontFamily ?? 'sans-serif'} xmlSpace="preserve">
+          {a.background && <rect x={0} y={0} width={width} height={height} fill={a.background} />}
+          <text
+            fill={color}
+            fontSize={size}
+            fontFamily={cssFamily(a.fontFamily)}
+            fontWeight={a.fontWeight === 'bold' ? 700 : 400}
+            fontStyle={a.fontStyle === 'italic' ? 'italic' : 'normal'}
+            xmlSpace="preserve"
+          >
             {(a.content ?? '').split(/\r?\n/).map((line, i) => (
-              <tspan key={i} x={2} y={size * (1 + i * 1.2)}>
+              <tspan key={i} x={textPadding(a)} y={baselineOffset(size, i, a)}>
                 {line}
               </tspan>
             ))}

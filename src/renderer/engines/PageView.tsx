@@ -128,7 +128,7 @@ export function PageView({ doc, pageNumber, widthPx, heightPx, thumbnail = false
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  const info: PdfPageInfo = doc.state.pages[pageNumber - 1]!;
+  const info: PdfPageInfo = doc.state.pages.find((p) => p.pageNumber === pageNumber) ?? doc.state.pages[0]!;
   const view = doc.loaded.geometry[pageNumber - 1]!.view;
   const box = info.cropBox ?? view;
   const size = displaySize(box, info.rotation);

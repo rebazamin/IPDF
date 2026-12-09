@@ -14,7 +14,8 @@ import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import { access, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, extname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { CompressionLevel, PdfPermissions } from '../shared/types';
 
 export interface ToolRunResult {
@@ -35,6 +36,8 @@ export interface ToolStatus {
   tesseractPath: string | null;
   /** Installerede Tesseract-sprogpakker (fx 'dan', 'eng'). */
   tesseractLanguages: readonly string[];
+  /** LibreOffice (soffice) til konvertering af Office-dokumenter. */
+  sofficePath: string | null;
 }
 
 const OUTPUT_TAIL_LIMIT = 16_000;
@@ -109,6 +112,7 @@ async function discoverWindowsToolDirs(): Promise<string[]> {
       const lower = entry.toLowerCase();
       if (lower.startsWith('qpdf')) dirs.push(join(root, entry, 'bin'));
       if (lower.startsWith('tesseract-ocr')) dirs.push(join(root, entry));
+      if (lower.startsWith('libreoffice')) dirs.push(join(root, entry, 'program'));
       if (lower === 'gs') {
         try {
           for (const version of await readdir(join(root, entry))) dirs.push(join(root, entry, version, 'bin'));
@@ -130,7 +134,7 @@ function searchDirectories(): string[] {
   dirs.push(...pathVar.split(delimiter).filter((dir) => dir.length > 0));
   if (process.platform === 'darwin') {
     // Apps startet fra Finder arver en kort PATH uden Homebrew/MacPorts.
-    dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin');
+    dirs.push('/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin', '/Applications/LibreOffice.app/Contents/MacOS');
   }
   dirs.push(...windowsToolDirs);
   return [...new Set(dirs)];
@@ -172,11 +176,13 @@ let cachedStatus: Promise<ToolStatus> | null = null;
 
 async function detectTools(): Promise<ToolStatus> {
   windowsToolDirs = await discoverWindowsToolDirs();
-  const [qpdfPath, ocrmypdfPath, tesseractPath] = await Promise.all([
+  const [qpdfPath, ocrmypdfPath, tesseractPath, sofficeCandidate] = await Promise.all([
     findExecutable('qpdf'),
     findExecutable('ocrmypdf'),
     findExecutable('tesseract'),
+    findExecutable('soffice'),
   ]);
+  const sofficePath = sofficeCandidate ?? (process.platform === 'linux' ? await findExecutable('libreoffice') : null);
 
   let qpdfVersion: string | null = null;
   let qpdfSupportsEncryption = false;
@@ -213,6 +219,7 @@ async function detectTools(): Promise<ToolStatus> {
   }
 
   return {
+    sofficePath,
     qpdfPath: verifiedQpdf,
     qpdfVersion,
     qpdfSupportsEncryption,
@@ -397,4 +404,48 @@ export async function ocrWithOcrmypdf(
   }
   const known = result.exitCode !== null ? OCR_EXIT_MESSAGES[result.exitCode] : undefined;
   throw new ToolError(known ?? describeFailure('OCRmyPDF', result));
+}
+
+/* ------------------------------------------------------------------ */
+/* LibreOffice                                                         */
+/* ------------------------------------------------------------------ */
+
+const OFFICE_TIMEOUT_MS = 3 * 60 * 1000;
+
+/**
+ * Konverterer ét dokument til PDF. Kører med en privat brugerprofil i temp-mappen,
+ * så konverteringen virker, selv om LibreOffice allerede er åben på maskinen.
+ * Returnerer stien til den færdige PDF.
+ */
+export async function convertWithLibreOffice(
+  sofficePath: string,
+  inputPath: string,
+  outDir: string,
+  profileDir: string,
+): Promise<string> {
+  const args = [
+    `-env:UserInstallation=${pathToFileURL(profileDir).href}`,
+    '--headless',
+    '--norestore',
+    '--nolockcheck',
+    '--nodefault',
+    '--nofirststartwizard',
+    '--convert-to',
+    'pdf',
+    '--outdir',
+    outDir,
+    inputPath,
+  ];
+  const result = await runTool(sofficePath, args, OFFICE_TIMEOUT_MS);
+  const output = join(outDir, `${basename(inputPath, extname(inputPath))}.pdf`);
+  try {
+    await access(output, fsConstants.F_OK);
+    return output;
+  } catch {
+    throw new ToolError(
+      result.timedOut
+        ? 'LibreOffice tog for lang tid og blev afbrudt.'
+        : `LibreOffice kunne ikke konvertere filen${result.exitCode !== 0 ? ` (kode ${String(result.exitCode)})` : ''}.`,
+    );
+  }
 }

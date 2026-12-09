@@ -30,6 +30,8 @@ async function load(data: Uint8Array): Promise<LoadedDocument> {
     wasmUrl: assets + 'wasm/',
     useWasm: false,
     stopAtErrors: true,
+    // Bevar fontdata, så "Rediger PDF" kan genbruge dokumentets egne fonte.
+    fontExtraProperties: true,
   });
   try {
     const [pdf, metadata] = await Promise.all([

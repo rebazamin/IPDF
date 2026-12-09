@@ -14,6 +14,7 @@ const OPERATION_LABEL: Readonly<Record<PdfOperation, string>> = {
   compress: 'Komprimerer',
   encrypt: 'Beskytter PDF',
   ocr: 'Scan og OCR',
+  convert: 'Konverterer til PDF',
 };
 
 const OPERATION_ICON: Readonly<Record<PdfOperation, IconName>> = {
@@ -21,6 +22,7 @@ const OPERATION_ICON: Readonly<Record<PdfOperation, IconName>> = {
   compress: 'compress',
   encrypt: 'lock',
   ocr: 'scan',
+  convert: 'upload',
 };
 
 /** Flydende kort nederst til højre: progress for lange opgaver + beskeder. */

@@ -27,7 +27,10 @@ import { guideFromDisplay } from './engines/measure';
 import { CalibrationDialog } from './components/CalibrationDialog';
 import { MeasurePanel } from './components/MeasurePanel';
 import { WorkspaceRail } from './components/WorkspaceRail';
-import { isElectron } from './platform/pdf-api';
+import { getPdfApi, isElectron } from './platform/pdf-api';
+import { MergeDialog } from './components/MergeDialog';
+import { ConvertDialog, NewDocumentDialog } from './components/CreateDialogs';
+import { PAPER_SIZES } from './engines/create';
 
 const THEME_STORAGE_KEY = 'ipdf-studio-theme';
 
@@ -68,6 +71,12 @@ export default function App(): React.JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [protectOpen, setProtectOpen] = useState(false);
   const [activeProToolId, setActiveProToolId] = useState<string | null>(null);
+  const [selectedPages, setSelectedPages] = useState<number[]>([]);
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [newOpen, setNewOpen] = useState(false);
+  const [convertOpen, setConvertOpen] = useState(false);
+  const activeId = activeDocument?.state.id ?? null;
+  useEffect(() => setSelectedPages([]), [activeId]);
   const showGrid = useStudioStore((s) => s.showGrid);
   const showRulers = useStudioStore((s) => s.showRulers);
   const measureTool = useStudioStore((s) => s.measureTool);
@@ -124,7 +133,13 @@ export default function App(): React.JSX.Element {
           if (activeDocument !== null) session.closeDocument(activeDocument.state.id);
           break;
         case 'merge':
-          void session.mergeFiles();
+          setMergeOpen(true);
+          break;
+        case 'createPdf':
+          setNewOpen(true);
+          break;
+        case 'convert':
+          setConvertOpen(true);
           break;
         case 'compress':
           void session.compressActive(compressLevel);
@@ -381,10 +396,28 @@ export default function App(): React.JSX.Element {
             pages={activeDocument.state.pages}
             pageSizes={activeDocument.pageSizes}
             activePage={activeDocument.state.activePage}
+            selectedPages={selectedPages}
+            onSelectionChange={setSelectedPages}
             renderThumbnail={(n, w) => <PageView key={activeDocument.state.id} doc={activeDocument} pageNumber={n} widthPx={w} thumbnail />}
             onSelectPage={session.setActivePage}
-            onRotatePage={session.rotatePage}
-            onToggleDeletePage={session.togglePageDeleted}
+            onRotatePages={(numbers) => useStudioStore.getState().rotatePages(numbers)}
+            onToggleDeletePages={(numbers) => useStudioStore.getState().togglePagesDeleted(numbers)}
+            onMovePages={(numbers, toIndex) => useStudioStore.getState().movePages(numbers, toIndex)}
+            onInsertFiles={(files, atIndex) => {
+              void (async () => {
+                // Indsæt i omvendt rækkefølge på samme indeks, så filerne lander i den valgte orden.
+                for (const file of [...files].reverse()) {
+                  await useStudioStore.getState().insertPdf({ fileName: file.name, data: new Uint8Array(await file.arrayBuffer()) }, atIndex);
+                }
+              })();
+            }}
+            onInsertFromDialog={(atIndex) => {
+              void (async () => {
+                const result = await getPdfApi().openFileDialog();
+                if (result.status === 'opened') await useStudioStore.getState().insertPdf(result.file, atIndex);
+                else if (result.status === 'error') notify('error', result.message);
+              })();
+            }}
           />
         )}
 
@@ -408,11 +441,12 @@ export default function App(): React.JSX.Element {
           onSelectPage={session.setActivePage}
           renderPage={activeDocument ? (n, w, h) => <PageView key={activeDocument.state.id} doc={activeDocument} pageNumber={n} widthPx={w} heightPx={h} /> : undefined}
           onFitZoom={session.setZoom}
+          onZoomTo={session.setZoom}
           showRulers={showRulers}
           scale={activeDocument?.state.scale}
           onCreateGuide={(pageNumber, orientation, fraction) => {
             const doc = activeDocument;
-            const info = doc?.state.pages[pageNumber - 1];
+            const info = doc?.state.pages.find((p) => p.pageNumber === pageNumber);
             const view = doc?.loaded.geometry[pageNumber - 1]?.view;
             if (!doc || !info || !view) return;
             const guide = guideFromDisplay(orientation, fraction, info.cropBox ?? view, info.rotation);
@@ -442,9 +476,19 @@ export default function App(): React.JSX.Element {
             : { distance: 'Mål afstand', perimeter: 'Mål omkreds', area: 'Mål areal', calibrate: 'Kalibrér målestok' }[measureTool]
         }
         scaleLabel={activeDocument ? `${activeDocument.state.scale.label} · ${activeDocument.state.scale.unit}` : null}
-        page={docState !== null ? { current: docState.activePage, total: docState.totalPages } : null}
+        page={
+          docState !== null
+            ? {
+                current: Math.max(1, docState.pages.findIndex((p) => p.pageNumber === docState.activePage) + 1),
+                total: docState.pages.length,
+              }
+            : null
+        }
         zoom={docState?.zoom ?? null}
-        onPageChange={session.setActivePage}
+        onPageChange={(position) => {
+          const target = docState?.pages[Math.max(0, Math.min(docState.pages.length - 1, position - 1))];
+          if (target) session.setActivePage(target.pageNumber);
+        }}
         onZoomChange={session.setZoom}
         onZoomStep={session.stepZoom}
       />
@@ -459,6 +503,41 @@ export default function App(): React.JSX.Element {
       />
 
       <CalibrationDialog />
+
+      <NewDocumentDialog
+        open={newOpen}
+        onCancel={() => setNewOpen(false)}
+        onCreate={async ({ sizeId, orientation, pages }) => {
+          const size = PAPER_SIZES.find((p) => p.id === sizeId) ?? PAPER_SIZES[0]!;
+          await useStudioStore.getState().createBlank(size, orientation, pages);
+          setNewOpen(false);
+        }}
+      />
+
+      <ConvertDialog
+        open={convertOpen}
+        officeAvailable={capabilities?.canConvertOffice ?? false}
+        officeReason={isDesktop ? 'Kræver LibreOffice installeret på computeren (gratis fra libreoffice.org). Genstart appen bagefter.' : 'Kun i desktop-appen (kræver LibreOffice).'}
+        onCancel={() => setConvertOpen(false)}
+        onImages={async (files, mode) => {
+          await useStudioStore.getState().convertImages(files, mode);
+          setConvertOpen(false);
+        }}
+        onOffice={async () => {
+          await useStudioStore.getState().convertOffice();
+          setConvertOpen(false);
+        }}
+      />
+
+      <MergeDialog
+        open={mergeOpen}
+        onCancel={() => setMergeOpen(false)}
+        onError={(message) => notify('error', message)}
+        onMerge={async (files) => {
+          await useStudioStore.getState().mergeOrdered(files);
+          setMergeOpen(false);
+        }}
+      />
 
       <ProgressOverlay tasks={session.tasks} toasts={session.toasts} onDismissToast={session.dismissToast} />
     </div>

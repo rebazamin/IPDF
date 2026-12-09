@@ -67,6 +67,12 @@ export async function createFixtures(dir = join(tmpdir(), 'ipdf-backend-fixtures
   closeSync(openSync(huge, 'w'));
   truncateSync(huge, 1100 * 1024 * 1024); // sparse – fylder ikke på disken
 
+  // Office-dokument (RTF i Windows-1252, som Word gemmer det)
+  writeFileSync(
+    join(dir, 'tilbud.rtf'),
+    "{\\rtf1\\ansi\\ansicpg1252\\deff0 {\\fonttbl {\\f0 Arial;}}\\f0\\fs28 Tilbud 4711 fra Lafuco\\par Montering af brandd\\'f8re\\par}",
+  );
+
   // Scannet side: rasterisér C.pdf og indlejr kun billedet (intet tekstlag).
   const scanPath = join(dir, 'scan.pdf');
   const raster = spawnSync('pdftoppm', ['-r', '150', '-png', '-singlefile', join(dir, 'C.pdf'), join(dir, 'scan')]);

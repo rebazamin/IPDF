@@ -19,6 +19,8 @@ import {
   type TaskProgressEvent,
   type ToolType,
 } from '../../shared/types';
+import { PDFDocument } from 'pdf-lib';
+import { createBlankPdf, imagesToPdf, type ImagePageMode, type Orientation, type PaperSize } from '../engines/create';
 import { acquireDocument, type LoadedDocument } from '../engines/document';
 import { rotationOf } from '../engines/coordinates';
 import { exportDocument } from '../engines/exportDocument';
@@ -190,12 +192,76 @@ async function travel(direction: 'past' | 'future') {
   }
 }
 
-function changePage(n: number, fn: (p: PdfPageInfo) => PdfPageInfo) {
+/** Sider identificeres ved pageNumber (position i den indlæste fil); rækkefølgen er arrayets rækkefølge. */
+export function hasPage(doc: StudioDocument, pageNumber: number): boolean {
+  return doc.state.pages.some((p) => p.pageNumber === pageNumber);
+}
+
+function changePages(numbers: readonly number[], fn: (p: PdfPageInfo) => PdfPageInfo) {
+  const set = new Set(numbers);
   commit((d) =>
-    d.state.pages[n - 1]
-      ? { ...edits(d), pages: d.state.pages.map((p) => (p.pageNumber === n ? fn(p) : p)) }
+    d.state.pages.some((p) => set.has(p.pageNumber))
+      ? { ...edits(d), pages: d.state.pages.map((p) => (set.has(p.pageNumber) ? fn(p) : p)) }
       : null,
   );
+}
+
+function changePage(n: number, fn: (p: PdfPageInfo) => PdfPageInfo) {
+  changePages([n], fn);
+}
+
+/** Flytter siderne (i deres nuværende indbyrdes rækkefølge) til indsætningspunktet `toIndex` (0…antal). */
+function movePages(numbers: readonly number[], toIndex: number) {
+  const set = new Set(numbers);
+  commit((d) => {
+    const pages = d.state.pages;
+    const moving = pages.filter((p) => set.has(p.pageNumber));
+    if (moving.length === 0) return null;
+    const before = pages.slice(0, Math.max(0, Math.min(pages.length, toIndex))).filter((p) => !set.has(p.pageNumber)).length;
+    const rest = pages.filter((p) => !set.has(p.pageNumber));
+    const next = [...rest.slice(0, before), ...moving, ...rest.slice(before)];
+    return next.every((p, i) => p === pages[i]) ? null : { ...edits(d), pages: next };
+  });
+}
+
+/** Indsætter alle sider fra en anden PDF ved `atIndex`. Basisfilen udvides; eksisterende sider beholder deres identitet. */
+async function insertPdf(file: { fileName: string; data: Uint8Array }, atIndex: number) {
+  await withActive(async (doc) => {
+    const base = await PDFDocument.load(doc.data, { updateMetadata: false });
+    let extra: PDFDocument;
+    try {
+      extra = await PDFDocument.load(file.data, { updateMetadata: false });
+    } catch {
+      throw new Error(`"${file.fileName}" kunne ikke læses (er den adgangskodebeskyttet?).`);
+    }
+    const oldCount = base.getPageCount();
+    for (const page of await base.copyPages(extra, extra.getPageIndices())) base.addPage(page);
+    const data = await base.save({ useObjectStreams: true });
+    const backing = await loadBacking(data);
+    const current = useStudioStore.getState().documents.find((d) => d.state.id === doc.state.id);
+    if (!current || !matches(current, version(doc))) {
+      backing.release();
+      if (current) notify('info', 'Dokumentet blev ændret undervejs. Prøv at indsætte igen.');
+      return false;
+    }
+    const added = backing.loaded.pages.slice(oldCount);
+    update(doc.state.id, (d) => {
+      const index = Math.max(0, Math.min(d.state.pages.length, atIndex));
+      return applyEdits(
+        {
+          ...d,
+          ...backing,
+          past: [...d.past, revision(d)],
+          future: [],
+          state: { ...d.state, totalPages: backing.loaded.pages.length },
+        },
+        { ...edits(d), pages: [...d.state.pages.slice(0, index), ...added, ...d.state.pages.slice(index)] },
+      );
+    });
+    doc.release();
+    notify('success', `${added.length} side${added.length === 1 ? '' : 'r'} indsat fra ${file.fileName}`);
+    return true;
+  });
 }
 
 function dismissToast(id: string) {
@@ -372,6 +438,56 @@ async function mergeFiles() {
   }
 }
 
+async function createBlank(size: PaperSize, orientation: Orientation, pages: number): Promise<void> {
+  try {
+    const data = await createBlankPdf(size, orientation, pages);
+    await addDocument({ filePath: null, fileName: 'Nyt dokument.pdf', data, sizeBytes: data.byteLength }, true);
+  } catch (e) {
+    report(e);
+  }
+}
+
+async function convertImages(files: readonly File[], mode: ImagePageMode): Promise<void> {
+  try {
+    const data = await imagesToPdf(files, mode);
+    const first = files[0]?.name.replace(/\.[^.]+$/, '') ?? 'Billeder';
+    const fileName = files.length === 1 ? `${first}.pdf` : 'Billeder.pdf';
+    await addDocument({ filePath: null, fileName, data, sizeBytes: data.byteLength }, true);
+    notify('success', `${files.length} billede${files.length === 1 ? '' : 'r'} konverteret til PDF`);
+  } catch (e) {
+    report(e);
+  }
+}
+
+async function convertOffice(): Promise<void> {
+  try {
+    const result = await getPdfApi().convertToPdfDialog();
+    if (result.status === 'canceled') return;
+    if (result.status === 'error') throw new Error(result.message);
+    result.rejected.forEach((r) => notify('error', r.message));
+    for (const file of result.files) await addDocument(file, true);
+  } catch (e) {
+    report(e);
+  }
+}
+
+/** Fletter de valgte filer i præcis den givne rækkefølge og åbner resultatet i en ny fane. */
+async function mergeOrdered(files: readonly OpenedPdfFile[]): Promise<void> {
+  try {
+    if (files.length < 2) {
+      notify('info', 'Vælg mindst to PDF-filer for at kombinere.');
+      return;
+    }
+    const sources: PdfSource[] = files.map((f) =>
+      f.filePath ? { kind: 'path', filePath: f.filePath } : { kind: 'buffer', fileName: f.fileName, data: f.data },
+    );
+    const data = output(await getPdfApi().mergePdfs({ sources }));
+    await addDocument({ filePath: null, fileName: 'Kombineret.pdf', data, sizeBytes: data.byteLength }, true);
+  } catch (e) {
+    report(e);
+  }
+}
+
 // A processor may change page count, geometry and text. Start a new edit baseline
 // only after validating the result and checking that the submitted revision still exists.
 async function processActive(run: (s: PdfSource) => Promise<PdfOperationResult>) {
@@ -391,7 +507,8 @@ async function processActive(run: (s: PdfSource) => Promise<PdfOperationResult>)
         );
       return false;
     }
-    const visibleBefore = doc.state.pages.slice(0, current.state.activePage).filter((p) => !p.isDeleted).length;
+    const position = doc.state.pages.findIndex((p) => p.pageNumber === current.state.activePage);
+    const visibleBefore = doc.state.pages.slice(0, position + 1).filter((p) => !p.isDeleted).length;
     update(doc.state.id, (d) => ({
       ...replacement,
       past: [...d.past, revision(d)],
@@ -448,7 +565,8 @@ function setZoom(value: number) {
 function setActivePage(value: number) {
   const doc = active();
   if (!doc || !Number.isFinite(value)) return;
-  const activePage = Math.max(1, Math.min(doc.state.totalPages, Math.round(value)));
+  const wanted = Math.round(value);
+  const activePage = hasPage(doc, wanted) ? wanted : (doc.state.pages[0]?.pageNumber ?? 1);
   if (activePage !== doc.state.activePage)
     update(doc.state.id, (d) => ({ ...d, state: { ...d.state, activePage } }));
 }
@@ -499,7 +617,7 @@ const actions = {
   addMeasurement(m: PdfMeasurement) {
     const minimum = m.kind === 'area' ? 3 : 2;
     commit((d) =>
-      d.state.pages[m.pageNumber - 1] && m.points.length >= minimum
+      hasPage(d, m.pageNumber) && m.points.length >= minimum
         ? { ...edits(d), measurements: [...d.state.measurements, m] }
         : null,
     );
@@ -518,7 +636,7 @@ const actions = {
   },
   addGuide(guide: Omit<PdfGuide, 'id'>) {
     commit((d) =>
-      d.state.pages[guide.pageNumber - 1] && Number.isFinite(guide.position)
+      hasPage(d, guide.pageNumber) && Number.isFinite(guide.position)
         ? { ...edits(d), guides: [...d.state.guides, { ...guide, id: crypto.randomUUID() }] }
         : null,
     );
@@ -567,6 +685,23 @@ const actions = {
   togglePageDeleted(n: number) {
     changePage(n, (p) => ({ ...p, isDeleted: !p.isDeleted }));
   },
+  rotatePages(numbers: readonly number[]) {
+    changePages(numbers, (p) => ({ ...p, rotation: rotationOf(p.rotation + 90) }));
+  },
+  /** Er alle valgte sider markeret til sletning, gendannes de; ellers markeres alle. */
+  togglePagesDeleted(numbers: readonly number[]) {
+    const doc = active();
+    if (!doc) return;
+    const set = new Set(numbers);
+    const all = doc.state.pages.filter((p) => set.has(p.pageNumber)).every((p) => p.isDeleted);
+    changePages(numbers, (p) => ({ ...p, isDeleted: !all }));
+  },
+  movePages,
+  insertPdf,
+  mergeOrdered,
+  createBlank,
+  convertImages,
+  convertOffice,
   compressActive(level: CompressionLevel) {
     return processActive((source) => getPdfApi().compressPdf({ source, level }));
   },
@@ -581,7 +716,7 @@ const actions = {
   },
   addAnnotation(a: PdfAnnotation) {
     commit((d) =>
-      d.state.pages[a.pageNumber - 1] && !d.state.annotations.some((x) => x.id === a.id)
+      hasPage(d, a.pageNumber) && !d.state.annotations.some((x) => x.id === a.id)
         ? { ...edits(d), annotations: [...d.state.annotations, a] }
         : null,
     );

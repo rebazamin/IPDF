@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { PAPER_SCALE, type DrawingScale, type PdfPageInfo, type ToolType } from '../../shared/types';
 import { rulerDivision, rulerNumber } from '../engines/measure';
 import { Icon } from './Icon';
@@ -23,6 +23,8 @@ interface CanvasAreaProps {
   onSelectPage: (pageNumber: number) => void;
   /** Kaldes én gang pr. nyt dokument med en zoom, der passer til lærredets bredde. */
   onFitZoom?: (zoom: number) => void;
+  /** Zoom med Shift/Ctrl + scrollhjul (eller knib på touchpad) omkring musen. */
+  onZoomTo?: (zoom: number) => void;
   showRulers: boolean;
   /** Tegningens målestok – styrer linealernes inddeling. */
   scale?: DrawingScale;
@@ -148,6 +150,7 @@ export function CanvasArea({
   onDropFiles,
   onSelectPage,
   onFitZoom,
+  onZoomTo,
   showRulers,
   scale = PAPER_SCALE,
   onCreateGuide,
@@ -205,6 +208,64 @@ export function CanvasArea({
     if (observedPage.current === activePage) return;
     pageRefs.current.get(activePage)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [activePage]);
+
+  /* ---------------- Zoom med Shift/Ctrl + scroll omkring musen ---------------- */
+
+  const zoom = document?.zoom ?? 1;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const onZoomToRef = useRef(onZoomTo);
+  onZoomToRef.current = onZoomTo;
+  const zoomAnchor = useRef<{ pageNumber: number; fx: number; fy: number; clientX: number; clientY: number } | null>(null);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (root === null || documentId === null) return;
+    const onWheel = (event: WheelEvent): void => {
+      if (!(event.shiftKey || event.ctrlKey || event.metaKey) || onZoomToRef.current === undefined) return;
+      event.preventDefault();
+      // Med Shift leverer Chromium ofte rullet som deltaX.
+      const delta = event.deltaY !== 0 ? event.deltaY : event.deltaX;
+      if (delta === 0) return;
+      const perUnit = event.deltaMode === 1 ? 0.05 : event.deltaMode === 2 ? 0.5 : 0.0015;
+      const factor = Math.min(1.25, Math.max(0.8, Math.exp(-delta * perUnit)));
+      const next = Math.min(4, Math.max(0.25, zoomRef.current * factor));
+      if (Math.abs(next - zoomRef.current) < 0.005) return;
+      // Husk punktet under musen (side + brøkdel), så det bliver stående efter zoom.
+      let best: { pageNumber: number; rect: DOMRect; distance: number } | null = null;
+      for (const [pageNumber, element] of pageRefs.current) {
+        const rect = element.getBoundingClientRect();
+        const dx = Math.max(rect.left - event.clientX, 0, event.clientX - rect.right);
+        const dy = Math.max(rect.top - event.clientY, 0, event.clientY - rect.bottom);
+        const distance = Math.hypot(dx, dy);
+        if (best === null || distance < best.distance) best = { pageNumber, rect, distance };
+      }
+      if (best !== null) {
+        zoomAnchor.current = {
+          pageNumber: best.pageNumber,
+          fx: (event.clientX - best.rect.left) / Math.max(1, best.rect.width),
+          fy: (event.clientY - best.rect.top) / Math.max(1, best.rect.height),
+          clientX: event.clientX,
+          clientY: event.clientY,
+        };
+      }
+      onZoomToRef.current(next);
+    };
+    root.addEventListener('wheel', onWheel, { passive: false });
+    return () => root.removeEventListener('wheel', onWheel);
+  }, [documentId]);
+
+  useLayoutEffect(() => {
+    const anchor = zoomAnchor.current;
+    const root = scrollRef.current;
+    if (anchor === null || root === null) return;
+    zoomAnchor.current = null;
+    const element = pageRefs.current.get(anchor.pageNumber);
+    if (element === undefined) return;
+    const rect = element.getBoundingClientRect();
+    root.scrollLeft += rect.left + anchor.fx * rect.width - anchor.clientX;
+    root.scrollTop += rect.top + anchor.fy * rect.height - anchor.clientY;
+  }, [zoom]);
 
   /* ---------------- Hjælpelinjer trækkes ud fra linealerne ---------------- */
 

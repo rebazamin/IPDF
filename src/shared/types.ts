@@ -59,7 +59,15 @@ export interface PdfAnnotation {
   strokeWidth: number;
   /** Skriftstørrelse i pt (text, form-text). */
   fontSize?: number;
+  /** 'Helvetica' | 'Times' | 'Courier' (søgbar PDF-tekst) eller 'embedded:<navn>' (dokumentets egen font). */
   fontFamily?: string;
+  fontWeight?: 'normal' | 'bold';
+  fontStyle?: 'normal' | 'italic';
+  /**
+   * Dækfarve bag teksten. Sættes, når eksisterende tekst i PDF'en redigeres eller
+   * slettes: den oprindelige tekst dækkes af denne farve, og den nye tekst tegnes ovenpå.
+   */
+  background?: HexColor;
   /**
    * Indhold afhængigt af type:
    *  - text / form-text: teksten
@@ -227,9 +235,9 @@ export type PdfSource =
   | { kind: 'path'; filePath: string }
   | { kind: 'buffer'; fileName: string; data: Uint8Array };
 
-export type PdfOperation = 'merge' | 'compress' | 'encrypt' | 'ocr';
+export type PdfOperation = 'merge' | 'compress' | 'encrypt' | 'ocr' | 'convert';
 
-export type ProcessingEngine = 'pdf-lib' | 'qpdf' | 'ocrmypdf';
+export type ProcessingEngine = 'pdf-lib' | 'qpdf' | 'ocrmypdf' | 'libreoffice';
 
 export interface TaskRequestBase {
   /** Valgfri id, så UI kan koble progress-events til opgaven. */
@@ -306,10 +314,13 @@ export interface EngineCapabilities {
   qpdf: boolean;
   /** OCRmyPDF fundet: OCR mulig. */
   ocr: boolean;
+  /** LibreOffice fundet: Word/Excel/PowerPoint kan konverteres til PDF. */
+  office: boolean;
   canMerge: boolean;
   canCompress: boolean;
   canEncrypt: boolean;
   canRunOcr: boolean;
+  canConvertOffice: boolean;
   maxFileSizeBytes: number;
 }
 
@@ -328,6 +339,8 @@ export interface ElectronPdfApi {
   compressPdf(request: CompressPdfRequest): Promise<PdfOperationResult>;
   encryptPdf(request: EncryptPdfRequest): Promise<PdfOperationResult>;
   runOcr(request: OcrRequest): Promise<PdfOperationResult>;
+  /** Vælg Office-dokumenter (Word, Excel, PowerPoint m.fl.) og konvertér dem til PDF med LibreOffice. */
+  convertToPdfDialog(): Promise<OpenFilesResult>;
   getCapabilities(): Promise<EngineCapabilities>;
   /** Lyt til progress fra lange opgaver. Returnerer en afmeldingsfunktion. */
   onProgress(listener: ProgressListener): Unsubscribe;
@@ -346,6 +359,7 @@ export const IPC_CHANNELS = {
   compressPdf: 'pdf:compress',
   encryptPdf: 'pdf:encrypt',
   runOcr: 'pdf:ocr',
+  convertToPdfDialog: 'pdf:convert-office-dialog',
   getCapabilities: 'app:get-capabilities',
   progress: 'task:progress',
 } as const;
@@ -354,6 +368,11 @@ export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
 
 /** 1 GiB – større filer afvises før de sendes over IPC. */
 export const MAX_PDF_FILE_SIZE_BYTES = 1024 * 1024 * 1024;
+
+/** Filtyper, LibreOffice kan konvertere til PDF. */
+export const OFFICE_EXTENSIONS: readonly string[] = [
+  'doc', 'docx', 'odt', 'rtf', 'txt', 'xls', 'xlsx', 'ods', 'csv', 'ppt', 'pptx', 'odp',
+];
 
 export const DEFAULT_OCR_LANGUAGES: readonly string[] = ['dan', 'eng'];
 

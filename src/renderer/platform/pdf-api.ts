@@ -255,12 +255,22 @@ const browserPdfApi: ElectronPdfApi = {
     return unavailable(request.taskId, 'OCR er kun tilgængelig i desktop-appen (kræver OCRmyPDF).');
   },
 
+  async convertToPdfDialog(): Promise<OpenFilesResult> {
+    return {
+      status: 'error',
+      errorCode: 'NOT_SUPPORTED_IN_BROWSER',
+      message: 'Konvertering af Office-filer kræver desktop-appen og LibreOffice.',
+    };
+  },
+
   async getCapabilities(): Promise<EngineCapabilities> {
     return {
       runtime: 'browser',
       platform: 'browser',
       qpdf: false,
       ocr: false,
+      office: false,
+      canConvertOffice: false,
       canMerge: true,
       canCompress: true,
       canEncrypt: false,

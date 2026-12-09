@@ -31,10 +31,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qpdf ocrmypdf tesseract-ocr-dan tesseract-ocr-eng poppler-utils xvfb
+            qpdf ocrmypdf tesseract-ocr-dan tesseract-ocr-eng poppler-utils xvfb libreoffice-writer-nogui
           qpdf --version | head -1
           ocrmypdf --version
           tesseract --list-langs
+          soffice --version
 
       - name: Install dependencies
         shell: bash

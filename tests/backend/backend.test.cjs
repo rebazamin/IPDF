@@ -156,6 +156,22 @@ const qpdf = (args) => spawnSync('qpdf', args, { encoding: 'utf8' });
     skip('OCR: scannet side bliver søgbar', caps.canRunOcr ? 'pdftoppm mangler til at lave testfilen' : 'OCRmyPDF/Tesseract ikke installeret');
   }
 
+  // --- Office → PDF (LibreOffice) ---
+  if (caps.canConvertOffice) {
+    events.length = 0;
+    queue({ canceled: false, filePaths: [F + 'tilbud.rtf', F + 'notpdf.pdf'] });
+    r = await call('pdf:convert-office-dialog');
+    const converted = r.status === 'opened' ? (await text(r.files[0].data)).join(' ') : '';
+    ok('Office: RTF konverteres med LibreOffice (tekst og æøå bevaret)', r.status === 'opened' && r.files[0].fileName === 'tilbud.pdf' && /Tilbud 4711 fra Lafuco/.test(converted) && /branddøre/.test(converted), converted.slice(0, 80));
+    ok('Office: ikke-understøttet fil rapporteres enkeltvis', r.status === 'opened' && r.rejected.length === 1 && r.rejected[0].fileName === 'notpdf.pdf', r.rejected?.[0]?.message);
+    ok('Office: progress afsluttes med done', events.at(-1)?.operation === 'convert' && events.at(-1)?.stage === 'done');
+    queue({ canceled: true, filePaths: [] });
+    ok('Office: annullering', (await call('pdf:convert-office-dialog')).status === 'canceled');
+  } else {
+    r = await call('pdf:convert-office-dialog');
+    ok('Office uden LibreOffice: ENGINE_UNAVAILABLE uden dialog', r.status === 'error' && r.errorCode === 'ENGINE_UNAVAILABLE', r.message);
+  }
+
   // --- Fejlvej med eksternt værktøj + oprydning ---
   const broken = read(F + 'A.pdf').slice(0, 400); // trunkeret PDF
   r = await call('pdf:compress', { level: 'high', source: { kind: 'buffer', fileName: 'broken.pdf', data: broken } });

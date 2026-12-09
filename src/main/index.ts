@@ -27,6 +27,7 @@ import {
   IPC_CHANNELS,
   looksLikePdf,
   MAX_PDF_FILE_SIZE_BYTES,
+  OFFICE_EXTENSIONS,
   type EngineCapabilities,
   type ErrorCode,
   type ErrorResult,
@@ -43,6 +44,7 @@ import {
   type TaskStage,
 } from '../shared/types';
 import {
+  convertWithLibreOffice,
   compressWithQpdf,
   encryptWithQpdf,
   getToolStatus,
@@ -649,6 +651,69 @@ function registerIpcHandlers(): void {
     };
   });
 
+  handle<OpenFilesResult>(IPC_CHANNELS.convertToPdfDialog, async (event) => {
+    try {
+      const tools = await getToolStatus();
+      if (tools.sofficePath === null) {
+        return errorResult(
+          'ENGINE_UNAVAILABLE',
+          'Konvertering af Word, Excel og PowerPoint kræver LibreOffice. Installér LibreOffice og genstart programmet.',
+        );
+      }
+      const sofficePath = tools.sofficePath;
+      const options: OpenDialogOptions = {
+        title: 'Konvertér til PDF',
+        defaultPath: dialogDirectory(),
+        properties: ['openFile', 'multiSelections'],
+        filters: [{ name: 'Office-dokumenter', extensions: [...OFFICE_EXTENSIONS] }],
+      };
+      const win = parentWindow(event);
+      const picked = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      if (picked.canceled || picked.filePaths.length === 0) return { status: 'canceled' };
+      const firstPath = picked.filePaths[0];
+      if (firstPath !== undefined) rememberDirectory(firstPath);
+
+      const taskId = randomUUID();
+      const report = createProgressReporter(event.sender, taskId, 'convert');
+      const files: OpenedPdfFile[] = [];
+      const rejected: RejectedFile[] = [];
+      const total = picked.filePaths.length;
+      report('queued', 0, 'Starter LibreOffice…');
+      for (let i = 0; i < total; i += 1) {
+        const source = picked.filePaths[i]!;
+        const name = basename(source);
+        const extension = extname(source).slice(1).toLowerCase();
+        report('processing', (i / total) * 100, `Konverterer ${name} (${i + 1} af ${total})…`);
+        try {
+          if (!OFFICE_EXTENSIONS.includes(extension)) throw new FileAccessError('READ_FAILED', `"${name}" er ikke et understøttet Office-dokument.`);
+          const info = await stat(source);
+          if (info.size > MAX_PDF_FILE_SIZE_BYTES) throw new FileAccessError('FILE_TOO_LARGE', `"${name}" er større end 1 GB.`);
+          const pdf = await withTempDir(async (dir) => {
+            // Arbejd på en kopi med et neutralt navn (undgår specialtegn og fillåse).
+            const input = join(dir, `dokument.${extension}`);
+            await writeFile(input, await readFile(source));
+            const output = await convertWithLibreOffice(sofficePath, input, dir, join(dir, 'profil'));
+            const buffer = await readFile(output);
+            return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+          });
+          if (!looksLikePdf(pdf)) throw new ToolError(`LibreOffice lavede ikke en gyldig PDF af "${name}".`);
+          files.push({ filePath: null, fileName: `${basename(name, extname(name))}.pdf`, sizeBytes: pdf.byteLength, data: pdf });
+        } catch (error: unknown) {
+          const failure = toErrorResult(error);
+          rejected.push({ fileName: name, errorCode: failure.errorCode, message: failure.message });
+        }
+      }
+      if (files.length === 0) {
+        report('failed', 100, rejected[0]?.message ?? 'Ingen filer kunne konverteres.');
+        return errorResult('ENGINE_FAILED', rejected.map((r) => r.message).join(' ') || 'Ingen filer kunne konverteres.');
+      }
+      report('done', 100, `${files.length} fil${files.length === 1 ? '' : 'er'} konverteret til PDF.`);
+      return { status: 'opened', files, rejected };
+    } catch (error: unknown) {
+      return toErrorResult(error);
+    }
+  });
+
   handle<EngineCapabilities>(IPC_CHANNELS.getCapabilities, async () => {
     const tools = await getToolStatus();
     const platform = process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
@@ -657,6 +722,8 @@ function registerIpcHandlers(): void {
       platform,
       qpdf: tools.qpdfPath !== null,
       ocr: tools.ocrmypdfPath !== null && tools.tesseractPath !== null,
+      office: tools.sofficePath !== null,
+      canConvertOffice: tools.sofficePath !== null,
       canMerge: true,
       canCompress: true,
       canEncrypt: tools.qpdfPath !== null && tools.qpdfSupportsEncryption,

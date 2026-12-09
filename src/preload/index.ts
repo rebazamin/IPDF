@@ -57,6 +57,8 @@ const electronPdfApi: ElectronPdfApi = {
 
   runOcr: (request: OcrRequest): Promise<PdfOperationResult> => ipcRenderer.invoke(IPC_CHANNELS.runOcr, request),
 
+  convertToPdfDialog: (): Promise<OpenFilesResult> => ipcRenderer.invoke(IPC_CHANNELS.convertToPdfDialog),
+
   getCapabilities: (): Promise<EngineCapabilities> => ipcRenderer.invoke(IPC_CHANNELS.getCapabilities),
 
   onProgress: (listener: ProgressListener): Unsubscribe => {

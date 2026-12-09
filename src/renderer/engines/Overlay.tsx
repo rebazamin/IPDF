@@ -1,9 +1,10 @@
-import { useRef, useState, type PointerEvent } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import type { PdfAnnotation, PdfPageInfo, PdfPoint } from '../../shared/types';
 import { useStudioStore, type StudioDocument } from '../store/session';
 import { displaySize, pageMatrix, screenToPdf, type Box } from './coordinates';
 import { Artwork } from './Artwork';
+import { TextEditor } from './TextEditor';
+import { detectFont, lineAt, nearestLine, sampleColors, textLines, type TextLine } from './textModel';
 
 type Gesture = {
   pointer: number;
@@ -101,10 +102,106 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
   const pendingImage = useRef<PdfAnnotation | null>(null);
   const gesture = useRef<Gesture | null>(null);
   const [draft, setDraft] = useState<PdfAnnotation | null>(null);
-  const [editor, setEditor] = useState<PdfAnnotation | null>(null);
+  const [editing, setEditing] = useState<{ a: PdfAnnotation; isNew: boolean } | null>(null);
+  const editor = editing?.a ?? null;
+  const [lines, setLines] = useState<TextLine[]>([]);
   const size = displaySize(box, info.rotation);
   const interactive = !thumbnail && !info.isDeleted;
   const currentTab = () => store().activeDocumentId === doc.state.id;
+
+  // Eksisterende tekst på siden (til klik-for-at-redigere og arv af font).
+  const wantsText = interactive && (tool === 'text' || tool === 'form-text');
+  useEffect(() => {
+    if (!wantsText) return;
+    let live = true;
+    void textLines(doc.loaded, info.pageNumber).then((found) => {
+      if (live) setLines(found);
+    });
+    return () => {
+      live = false;
+    };
+  }, [wantsText, doc.loaded, info.pageNumber]);
+
+  const pageCanvas = () => svg.current?.parentElement?.querySelector('canvas') ?? null;
+  const view = doc.loaded.geometry[info.pageNumber - 1]?.view ?? box;
+
+  /** Annotationens øverste venstre hjørne på skærmen + pixel pr. punkt. */
+  const locate = useCallback(() => {
+    const el = svg.current;
+    const a = editing?.a;
+    if (!el || !a) return null;
+    const rect = el.getBoundingClientRect();
+    const pxPerPt = rect.width / size.width;
+    const [m0, m1, m2, m3, m4, m5] = pageMatrix(box, info.rotation);
+    const corners = [
+      { x: a.x, y: a.y },
+      { x: a.x + a.width, y: a.y },
+      { x: a.x, y: a.y + a.height },
+      { x: a.x + a.width, y: a.y + a.height },
+    ].map((p) => ({ x: m0 * p.x + m2 * p.y + m4, y: m1 * p.x + m3 * p.y + m5 }));
+    return {
+      left: rect.left + Math.min(...corners.map((c) => c.x)) * pxPerPt,
+      top: rect.top + Math.min(...corners.map((c) => c.y)) * pxPerPt,
+      pxPerPt,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing?.a.id, box, info.rotation, size.width]);
+
+  /** Klik på eksisterende PDF-tekst: lav en erstatning med samme font, størrelse og farver. */
+  const beginReplace = async (line: TextLine) => {
+    const detected = await detectFont(doc.loaded, info.pageNumber, line);
+    const cover = { x: line.x - 1, y: line.y - 1, width: line.width + 2, height: line.height + 2 };
+    const colors = sampleColors(pageCanvas(), view, cover);
+    if (!currentTab()) return;
+    setEditing({
+      isNew: true,
+      a: {
+        id: crypto.randomUUID(),
+        type: 'text',
+        pageNumber: info.pageNumber,
+        ...cover,
+        color: colors.text,
+        background: colors.background,
+        strokeWidth: 1,
+        fontSize: line.fontSize,
+        fontFamily: detected.fontFamily,
+        fontWeight: detected.fontWeight,
+        fontStyle: detected.fontStyle,
+        content: line.str,
+      },
+    });
+  };
+
+  /** Ny tekst arver font, størrelse og farve fra nærmeste tekst på siden. */
+  const beginNewText = async (a: PdfAnnotation) => {
+    const near = nearestLine(lines, { x: a.x, y: a.y });
+    let next: PdfAnnotation = { ...a, content: a.content ?? '', fontSize: a.fontSize ?? 12, fontFamily: 'Helvetica' };
+    if (near && a.type === 'text') {
+      const detected = await detectFont(doc.loaded, info.pageNumber, near);
+      const colors = sampleColors(pageCanvas(), view, near);
+      next = {
+        ...next,
+        fontSize: near.fontSize,
+        fontFamily: detected.fontFamily,
+        fontWeight: detected.fontWeight,
+        fontStyle: detected.fontStyle,
+        color: colors.text,
+      };
+    }
+    if (currentTab()) setEditing({ isNew: true, a: next });
+  };
+
+  const finishEditing = (a: PdfAnnotation) => {
+    const wasNew = editing?.isNew ?? false;
+    setEditing(null);
+    if (!currentTab()) return;
+    const empty = (a.content ?? '').trim().length === 0;
+    if (empty && !a.background) {
+      if (!wasNew) store().removeAnnotation(a.id);
+      return;
+    }
+    commit(a);
+  };
   const commit = (a: PdfAnnotation) => {
     if (!currentTab()) return;
     if (annotations.some((item) => item.id === a.id)) store().updateAnnotation(a.id, a);
@@ -127,7 +224,7 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
     return { x: clamp(pt.x, box.x, box.x + box.width), y: clamp(pt.y, box.y, box.y + box.height) };
   };
   const start = (e: PointerEvent<SVGSVGElement>) => {
-    if (!interactive || e.button !== 0 || gesture.current || editor || !currentTab()) return;
+    if (!interactive || e.button !== 0 || gesture.current || !currentTab()) return;
     const p = location(e);
     let initial: PdfAnnotation;
     let kind: Gesture['kind'] = 'create';
@@ -139,6 +236,22 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
       initial = hit;
       kind = (e.target as Element).hasAttribute('data-resize') ? 'resize' : 'move';
     } else {
+      if (tool === 'text') {
+        const existing = annotations.find(
+          (a) => a.type === 'text' && p.x >= a.x && p.x <= a.x + a.width && p.y >= a.y && p.y <= a.y + a.height,
+        );
+        if (existing) {
+          e.preventDefault();
+          setEditing({ a: existing, isNew: false });
+          return;
+        }
+        const line = lineAt(lines, p);
+        if (line) {
+          e.preventDefault();
+          void beginReplace(line);
+          return;
+        }
+      }
       initial = {
         id: crypto.randomUUID(),
         type: tool,
@@ -174,7 +287,7 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
       return;
     }
     if (Math.hypot(p.x - g.start.x, p.y - g.start.y) < 3 && !a.points) a = defaultBounds(a, box);
-    if (a.type === 'text' || a.type === 'form-text') setEditor(a);
+    if (a.type === 'text' || a.type === 'form-text') void beginNewText(a);
     else if (a.type === 'image') {
       pendingImage.current = a;
       input.current?.click();
@@ -200,7 +313,8 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
       store().notify('error', e instanceof Error ? e.message : 'Billedet kunne ikke åbnes.');
     }
   };
-  const shown = draft ? [...annotations.filter((a) => a.id !== draft.id), draft] : annotations;
+  const visible = editor ? annotations.filter((a) => a.id !== editor.id) : annotations;
+  const shown = draft ? [...visible.filter((a) => a.id !== draft.id), draft] : visible;
   const selection = interactive && tool === 'select' ? (draft ?? selected) : null;
   const handle = Math.max(4, (size.width * 8) / (svg.current?.clientWidth || size.width));
   return (
@@ -229,7 +343,7 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
           if (!interactive || tool !== 'select') return;
           const id = (e.target as Element).closest('[data-annotation]')?.getAttribute('data-annotation');
           const a = annotations.find((item) => item.id === id);
-          if (a?.type === 'text' || a?.type === 'form-text') setEditor(a);
+          if (a?.type === 'text' || a?.type === 'form-text') setEditing({ a, isNew: false });
           if (a?.type === 'form-checkbox') commit({ ...a, content: a.content === 'true' ? 'false' : 'true' });
         }}
       >
@@ -286,48 +400,24 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
           }}
         />
       )}
-      {editor &&
-        createPortal(
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Rediger tekst"
-            className="fixed inset-0 z-50 grid place-items-center bg-black/40"
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (e.key === 'Escape') setEditor(null);
-            }}
-          >
-            <form
-              className="grid gap-3 rounded-xl bg-white p-4 text-slate-900 shadow-xl"
-              onSubmit={(e) => {
-                e.preventDefault();
-                commit(editor);
-                setEditor(null);
-              }}
-            >
-              <label>
-                Tekst
-                <textarea
-                  autoFocus
-                  rows={3}
-                  className="mt-1 block w-72 rounded border p-2"
-                  value={editor.content ?? ''}
-                  onChange={(e) => setEditor({ ...editor, content: e.target.value })}
-                />
-              </label>
-              <div className="flex justify-end gap-3">
-                <button type="button" onClick={() => setEditor(null)}>
-                  Annuller
-                </button>
-                <button type="submit" className="rounded bg-indigo-600 px-3 py-1 text-white">
-                  Anvend
-                </button>
-              </div>
-            </form>
-          </div>,
-          document.body,
-        )}
+      {editing && (
+        <TextEditor
+          key={editing.a.id}
+          annotation={editing.a}
+          locate={locate}
+          onCommit={finishEditing}
+          onCancel={() => setEditing(null)}
+          onDelete={() => {
+            const a = editing.a;
+            // Redigeret original-tekst: behold dækfeltet, så teksten er slettet i PDF'en.
+            if (a.background) finishEditing({ ...a, content: '' });
+            else {
+              setEditing(null);
+              if (!editing.isNew) store().removeAnnotation(a.id);
+            }
+          }}
+        />
+      )}
     </>
   );
 }

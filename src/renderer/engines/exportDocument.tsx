@@ -18,6 +18,7 @@ import { Artwork } from './Artwork';
 import { acquireDocument, type LoadedDocument } from './document';
 import { toPdfLib, type Box, type PageGeometry } from './coordinates';
 import { measurementsToAnnotations } from './measure';
+import { baselineOffset, canvasFont, pdfStandardFont, textPadding } from './fonts';
 
 function canvasFor(box: Box) {
   // 216 dpi for ordinary pages. Bound memory and dimensions for plan drawings.
@@ -44,7 +45,52 @@ async function png(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+function hexToRgb(color: string) {
+  const v = color.substring(1);
+  const ch = (o: number) => parseInt(v.slice(o, o + 2), 16) / 255;
+  return rgb(ch(0), ch(2), ch(4));
+}
+
+/** Tekst tegnes direkte på canvas, så også dokumentets egne (indlejrede) fonte bruges. */
+async function paintText(ctx: CanvasRenderingContext2D, a: PdfAnnotation, box: Box, scale: number) {
+  const size = a.fontSize ?? 14;
+  const fontSpec = canvasFont(a, size * scale);
+  try {
+    await document.fonts.load(fontSpec, a.content ?? '');
+  } catch {
+    // Falder tilbage til systemets font.
+  }
+  const left = (a.x - box.x) * scale;
+  const top = (a.y - box.y) * scale;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, a.width * scale, a.height * scale);
+  ctx.clip();
+  if (a.background) {
+    ctx.fillStyle = a.background;
+    ctx.fillRect(left, top, a.width * scale, a.height * scale);
+  }
+  if (a.type === 'form-text') {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(left, top, a.width * scale, a.height * scale);
+    ctx.strokeStyle = a.color;
+    ctx.lineWidth = scale;
+    ctx.strokeRect(left + scale / 2, top + scale / 2, a.width * scale - scale, a.height * scale - scale);
+  }
+  ctx.font = fontSpec;
+  ctx.fillStyle = a.color;
+  ctx.textBaseline = 'alphabetic';
+  (a.content ?? '').split(/\r?\n/).forEach((line, i) => {
+    ctx.fillText(line, left + textPadding(a) * scale, top + baselineOffset(size, i, a) * scale);
+  });
+  ctx.restore();
+}
+
 async function paint(ctx: CanvasRenderingContext2D, a: PdfAnnotation, box: Box, scale: number) {
+  if (a.type === 'text' || a.type === 'form-text') {
+    await paintText(ctx, a, box, scale);
+    return;
+  }
   const margin = Math.max(1, a.strokeWidth);
   const bounds = {
     x: a.x - margin,
@@ -100,7 +146,7 @@ async function drawAnnotation(
   page: PDFPage,
   g: PageGeometry,
   a: PdfAnnotation,
-  font: () => PDFFont,
+  font: (name: StandardFonts) => PDFFont,
 ) {
   const pos = toPdfLib({ x: a.x, y: a.y + a.height }, g);
   const rect = { ...pos, width: a.width / g.unit, height: a.height / g.unit };
@@ -129,9 +175,10 @@ async function drawAnnotation(
     }
     return;
   }
-  if ((a.type === 'text' || a.type === 'form-text') && (!a.fontFamily || a.fontFamily === 'sans-serif')) {
+  const standard = a.type === 'text' || a.type === 'form-text' ? pdfStandardFont(a) : null;
+  if (standard !== null) {
     const lines = (a.content ?? '').split(/\r?\n/);
-    const face = font();
+    const face = font(standard);
     const chars = new Set(face.getCharacterSet());
     if (lines.every((line) => Array.from(line).every((char) => chars.has(char.codePointAt(0)!)))) {
       page.pushOperators(
@@ -140,12 +187,13 @@ async function drawAnnotation(
         clip(),
         endPath(),
       );
+      if (a.background) page.drawRectangle({ ...rect, color: hexToRgb(a.background) });
       if (a.type === 'form-text')
         page.drawRectangle({ ...rect, color: rgb(1, 1, 1), borderColor: color, borderWidth: 1 / g.unit });
       const size = a.fontSize ?? 14;
       lines.forEach((line, i) =>
         page.drawText(line, {
-          ...toPdfLib({ x: a.x + 2, y: a.y + size * (1 + i * 1.2) }, g),
+          ...toPdfLib({ x: a.x + textPadding(a), y: a.y + baselineOffset(size, i, a) }, g),
           size: size / g.unit,
           font: face,
           color,
@@ -222,12 +270,22 @@ export async function exportDocument(data: Uint8Array, input: PdfDocumentState):
     }
     if (
       state.annotations.length === 0 &&
-      state.pages.every((p, i) => !p.isDeleted && !p.cropBox && p.rotation === loaded.pages[i]?.rotation)
+      state.pages.every(
+        (p, i) => p.pageNumber === i + 1 && !p.isDeleted && !p.cropBox && p.rotation === loaded.pages[i]?.rotation,
+      ) &&
+      state.pages.length === loaded.pages.length
     )
       return data;
     const original = await PDFDocument.load(data, { updateMetadata: false });
-    let standard: PDFFont | undefined;
-    const font = () => (standard ??= original.embedStandardFont(StandardFonts.Helvetica));
+    const fonts = new Map<StandardFonts, PDFFont>();
+    const font = (name: StandardFonts) => {
+      let face = fonts.get(name);
+      if (!face) {
+        face = original.embedStandardFont(name);
+        fonts.set(name, face);
+      }
+      return face;
+    };
     for (const info of state.pages) {
       if (info.isDeleted) continue;
       const page = original.getPage(info.pageNumber - 1);
@@ -241,7 +299,14 @@ export async function exportDocument(data: Uint8Array, input: PdfDocumentState):
       for (const a of state.annotations.filter((a) => a.pageNumber === info.pageNumber))
         await drawAnnotation(original, page, geometry, a, font);
     }
-    for (const p of [...state.pages].reverse()) if (p.isDeleted) original.removePage(p.pageNumber - 1);
+    // Rækkefølge og sletning: genopbyg sidetræet i den viste rækkefølge.
+    const kept = state.pages.filter((p) => !p.isDeleted);
+    const unchanged = kept.length === original.getPageCount() && kept.every((p, i) => p.pageNumber === i + 1);
+    if (!unchanged) {
+      const ordered = kept.map((info) => original.getPage(info.pageNumber - 1));
+      for (let i = original.getPageCount() - 1; i >= 0; i -= 1) original.removePage(i);
+      for (const page of ordered) original.addPage(page);
+    }
     return await original.save();
   } finally {
     lease.release();
