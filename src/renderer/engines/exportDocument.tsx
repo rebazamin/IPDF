@@ -17,6 +17,7 @@ import type { PdfAnnotation, PdfDocumentState } from '../../shared/types';
 import { Artwork } from './Artwork';
 import { acquireDocument, type LoadedDocument } from './document';
 import { toPdfLib, type Box, type PageGeometry } from './coordinates';
+import { measurementsToAnnotations } from './measure';
 
 function canvasFor(box: Box) {
   // 216 dpi for ordinary pages. Bound memory and dimensions for plan drawings.
@@ -204,7 +205,12 @@ async function flattened(doc: PDFDocument, loaded: LoadedDocument, state: PdfDoc
   }
 }
 
-export async function exportDocument(data: Uint8Array, state: PdfDocumentState): Promise<Uint8Array> {
+export async function exportDocument(data: Uint8Array, input: PdfDocumentState): Promise<Uint8Array> {
+  // Målinger brændes ind som almindelige streger og tekst (se measure.ts).
+  const state: PdfDocumentState = {
+    ...input,
+    annotations: [...input.annotations, ...measurementsToAnnotations(input)],
+  };
   if (!state.pages.some((p) => !p.isDeleted)) throw new Error('Behold mindst én side før du gemmer.');
   const lease = acquireDocument(data);
   try {

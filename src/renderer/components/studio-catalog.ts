@@ -21,7 +21,10 @@ export type StudioCommand =
   | 'deletePage'
   | 'toggleTheme'
   | 'toggleGrid'
-  | 'toggleRulers';
+  | 'toggleRulers'
+  | 'toggleSnap'
+  | 'measure'
+  | 'calibrate';
 
 /** Hvad et værktøj kræver for at kunne bruges. */
 export type ToolRequirement = 'document' | 'encrypt' | 'ocr';
@@ -96,11 +99,11 @@ export const PRO_TOOLS: readonly ProTool[] = [
   { id: 'redact', label: 'Bortrediger en PDF', description: 'Fjern følsomt indhold permanent.', workspace: 'security', icon: 'redact', action: tool('redact'), requires: ['document'], keywords: ['sværtning', 'skjul', 'gdpr'] },
 
   // 6. Mål & Præcision
-  { id: 'measure', label: 'Mål objekter', description: 'Afstand, omkreds og areal.', workspace: 'measure', icon: 'ruler', action: planned, requires: ['document'], keywords: ['mål', 'areal', 'afstand'] },
-  { id: 'rulers', label: 'Linealer', description: 'Vis linealer i centimeter langs siderne.', workspace: 'measure', icon: 'ruler', action: cmd('toggleRulers'), requires: ['document'], keywords: ['lineal', 'hjælpelinje'] },
-  { id: 'grid', label: 'Gitter', description: 'Vis et 1 cm-gitter over siderne.', workspace: 'measure', icon: 'pages', action: cmd('toggleGrid'), requires: ['document'], keywords: ['gitter', 'raster'] },
-  { id: 'guides-snap', label: 'Hjælpelinjer & snap', description: 'Træk hjælpelinjer og fastgør objekter.', workspace: 'measure', icon: 'ruler', action: planned, requires: ['document'], keywords: ['hjælpelinje', 'snap'] },
-  { id: 'scale', label: 'Målestok-kalibrering', description: 'Kalibrér tegningens målestok.', workspace: 'measure', icon: 'ruler', action: planned, requires: ['document'], keywords: ['målestok', 'skala', '1:100'] },
+  { id: 'measure', label: 'Mål objekter', description: 'Afstand, omkreds og areal i tegningens målestok.', workspace: 'measure', icon: 'ruler', action: cmd('measure'), requires: ['document'], keywords: ['mål', 'areal', 'afstand', 'omkreds', 'm2'] },
+  { id: 'rulers', label: 'Linealer', description: 'Vis linealer i tegningens målestok langs siderne.', workspace: 'measure', icon: 'ruler', action: cmd('toggleRulers'), requires: ['document'], keywords: ['lineal', 'hjælpelinje'] },
+  { id: 'grid', label: 'Gitter', description: 'Vis et gitter i tegningens målestok over siderne.', workspace: 'measure', icon: 'pages', action: cmd('toggleGrid'), requires: ['document'], keywords: ['gitter', 'raster'] },
+  { id: 'guides-snap', label: 'Hjælpelinjer & snap', description: 'Træk hjælpelinjer fra linealerne. Snap til punkter, linjer og gitter.', workspace: 'measure', icon: 'ruler', action: cmd('toggleSnap'), requires: ['document'], keywords: ['hjælpelinje', 'snap'] },
+  { id: 'scale', label: 'Målestok-kalibrering', description: 'Klik to punkter med kendt afstand og angiv længden.', workspace: 'measure', icon: 'ruler', action: cmd('calibrate'), requires: ['document'], keywords: ['målestok', 'skala', '1:100', 'kalibrer'] },
 
   // 7. Avanceret / Pro
   { id: 'print-production', label: 'Printproduktion', description: 'Forhåndsvis output og farveadskillelse.', workspace: 'advanced', icon: 'file', action: planned, requires: ['document'], keywords: ['tryk', 'print'] },

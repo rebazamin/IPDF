@@ -23,6 +23,9 @@ import { ToolPanel } from './components/ToolPanel';
 import { TopBar, type Theme } from './components/TopBar';
 import { useStudioSession, useStudioStore } from './store/session';
 import { PageView } from './engines/PageView';
+import { guideFromDisplay } from './engines/measure';
+import { CalibrationDialog } from './components/CalibrationDialog';
+import { MeasurePanel } from './components/MeasurePanel';
 import { WorkspaceRail } from './components/WorkspaceRail';
 import { isElectron } from './platform/pdf-api';
 
@@ -65,8 +68,10 @@ export default function App(): React.JSX.Element {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [protectOpen, setProtectOpen] = useState(false);
   const [activeProToolId, setActiveProToolId] = useState<string | null>(null);
-  const [showGrid, setShowGrid] = useState(false);
-  const [showRulers, setShowRulers] = useState(false);
+  const showGrid = useStudioStore((s) => s.showGrid);
+  const showRulers = useStudioStore((s) => s.showRulers);
+  const measureTool = useStudioStore((s) => s.measureTool);
+  const snapEnabled = useStudioStore((s) => s.snapEnabled);
   const [compressLevel, setCompressLevel] = useState<CompressionLevel>('medium');
   const [ocrSettings, setOcrSettings] = useState<OcrSettings>({ languages: [...DEFAULT_OCR_LANGUAGES], deskew: true });
 
@@ -128,10 +133,21 @@ export default function App(): React.JSX.Element {
           void session.runOcrOnActive(ocrSettings.languages, ocrSettings.deskew);
           break;
         case 'toggleGrid':
-          setShowGrid((value) => !value);
+          useStudioStore.getState().toggleGrid();
           break;
         case 'toggleRulers':
-          setShowRulers((value) => !value);
+          useStudioStore.getState().toggleRulers();
+          break;
+        case 'toggleSnap':
+          useStudioStore.getState().setSnapEnabled(!useStudioStore.getState().snapEnabled);
+          break;
+        case 'measure': {
+          const current = useStudioStore.getState().measureTool;
+          useStudioStore.getState().setMeasureTool(current === null || current === 'calibrate' ? 'distance' : null);
+          break;
+        }
+        case 'calibrate':
+          useStudioStore.getState().setMeasureTool(useStudioStore.getState().measureTool === 'calibrate' ? null : 'calibrate');
           break;
         case 'protect':
           setProtectOpen(true);
@@ -266,6 +282,21 @@ export default function App(): React.JSX.Element {
           store.removeAnnotation(doc.selectedAnnotationId);
           return;
         }
+        if ((key === 'delete' || key === 'backspace') && store.selectedMeasurementId !== null && store.measureTool === null) {
+          event.preventDefault();
+          store.removeMeasurement(store.selectedMeasurementId);
+          return;
+        }
+        if (key === 'escape' && !mod) {
+          if (store.measureTool !== null) store.setMeasureTool(null);
+          else if (store.selectedMeasurementId !== null) store.selectMeasurement(null);
+          return;
+        }
+        if (key === 'm' && !mod && !event.altKey) {
+          event.preventDefault();
+          store.setMeasureTool(store.measureTool === 'distance' ? null : 'distance');
+          return;
+        }
       }
       if (mod) {
         if (key === 'o') {
@@ -324,12 +355,20 @@ export default function App(): React.JSX.Element {
             workspace={workspace}
             availability={availability}
             activeToolId={activeProToolId}
-            toggledToolIds={[...(showGrid ? ['grid'] : []), ...(showRulers ? ['rulers'] : [])]}
+            toggledToolIds={[
+              ...(showGrid ? ['grid'] : []),
+              ...(showRulers ? ['rulers'] : []),
+              ...(snapEnabled ? ['guides-snap'] : []),
+              ...(measureTool !== null && measureTool !== 'calibrate' ? ['measure'] : []),
+              ...(measureTool === 'calibrate' ? ['scale'] : []),
+            ]}
             footer={
               workspace === 'edit' ? (
                 <CompressOptions level={compressLevel} onChange={setCompressLevel} />
               ) : workspace === 'security' ? (
                 <OcrOptions settings={ocrSettings} disabled={!availability.canRunOcr} onChange={setOcrSettings} />
+              ) : workspace === 'measure' ? (
+                <MeasurePanel />
               ) : undefined
             }
             onRunTool={runProTool}
@@ -369,8 +408,16 @@ export default function App(): React.JSX.Element {
           onSelectPage={session.setActivePage}
           renderPage={activeDocument ? (n, w, h) => <PageView key={activeDocument.state.id} doc={activeDocument} pageNumber={n} widthPx={w} heightPx={h} /> : undefined}
           onFitZoom={session.setZoom}
-          showGrid={showGrid}
           showRulers={showRulers}
+          scale={activeDocument?.state.scale}
+          onCreateGuide={(pageNumber, orientation, fraction) => {
+            const doc = activeDocument;
+            const info = doc?.state.pages[pageNumber - 1];
+            const view = doc?.loaded.geometry[pageNumber - 1]?.view;
+            if (!doc || !info || !view) return;
+            const guide = guideFromDisplay(orientation, fraction, info.cropBox ?? view, info.rotation);
+            useStudioStore.getState().addGuide({ pageNumber, ...guide });
+          }}
         >
           {activeDocument !== null && (
             <FloatingDock
@@ -389,7 +436,12 @@ export default function App(): React.JSX.Element {
 
       <StatusBar
         isDesktop={isDesktop}
-        activeToolLabel={dockToolLabel(activeTool)}
+        activeToolLabel={
+          measureTool === null
+            ? dockToolLabel(activeTool)
+            : { distance: 'Mål afstand', perimeter: 'Mål omkreds', area: 'Mål areal', calibrate: 'Kalibrér målestok' }[measureTool]
+        }
+        scaleLabel={activeDocument ? `${activeDocument.state.scale.label} · ${activeDocument.state.scale.unit}` : null}
         page={docState !== null ? { current: docState.activePage, total: docState.totalPages } : null}
         zoom={docState?.zoom ?? null}
         onPageChange={session.setActivePage}
@@ -405,6 +457,8 @@ export default function App(): React.JSX.Element {
         onCancel={() => setProtectOpen(false)}
         onSubmit={session.protectActive}
       />
+
+      <CalibrationDialog />
 
       <ProgressOverlay tasks={session.tasks} toasts={session.toasts} onDismissToast={session.dismissToast} />
     </div>

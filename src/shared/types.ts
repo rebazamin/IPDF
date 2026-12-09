@@ -72,6 +72,48 @@ export interface PdfAnnotation {
 }
 
 /* ------------------------------------------------------------------ */
+/* Mål & præcision                                                     */
+/* ------------------------------------------------------------------ */
+
+export type MeasureKind = 'distance' | 'perimeter' | 'area';
+
+/** En måling i samme koordinatsystem som annotationer (PDF-punkter, urotereret side). */
+export interface PdfMeasurement {
+  id: string;
+  kind: MeasureKind;
+  pageNumber: number;
+  /** distance: 2 punkter. perimeter: ≥ 2 punkter (åben polylinje). area: ≥ 3 punkter (lukket polygon). */
+  points: PdfPoint[];
+  color: HexColor;
+}
+
+/**
+ * Hjælpelinje på en side. axis 'x' = lodret linje ved x = position i den
+ * uroterede side; 'y' = vandret linje ved y = position. Ved siderotation følger
+ * linjen siden, præcis som annotationer.
+ */
+export interface PdfGuide {
+  id: string;
+  pageNumber: number;
+  axis: 'x' | 'y';
+  position: number;
+}
+
+export type LengthUnit = 'mm' | 'cm' | 'm';
+
+/** Tegningens målestok – gælder hele dokumentet. */
+export interface DrawingScale {
+  /** Virkelige millimeter pr. PDF-punkt. 1:1 = 25,4 / 72. */
+  mmPerPoint: number;
+  /** Visningsnavn, fx "1:100" eller "Kalibreret". */
+  label: string;
+  unit: LengthUnit;
+}
+
+/** 1:1 på papir, vist i millimeter. */
+export const PAPER_SCALE: Readonly<DrawingScale> = { mmPerPoint: 25.4 / 72, label: '1:1', unit: 'mm' };
+
+/* ------------------------------------------------------------------ */
 /* Dokument og sider                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -95,6 +137,9 @@ export interface PdfDocumentState {
   totalPages: number;
   pages: PdfPageInfo[];
   annotations: PdfAnnotation[];
+  measurements: PdfMeasurement[];
+  guides: PdfGuide[];
+  scale: DrawingScale;
   /** 1 = 100 %. */
   zoom: number;
   /** 1-baseret. */

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import type { PdfPageInfo, ToolType } from '../../shared/types';
+import { useEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { PAPER_SCALE, type DrawingScale, type PdfPageInfo, type ToolType } from '../../shared/types';
+import { rulerDivision, rulerNumber } from '../engines/measure';
 import { Icon } from './Icon';
 import { cx } from './studio-catalog';
 import type { PageSize } from './useStudioSession';
@@ -22,8 +23,11 @@ interface CanvasAreaProps {
   onSelectPage: (pageNumber: number) => void;
   /** Kaldes én gang pr. nyt dokument med en zoom, der passer til lærredets bredde. */
   onFitZoom?: (zoom: number) => void;
-  showGrid: boolean;
   showRulers: boolean;
+  /** Tegningens målestok – styrer linealernes inddeling. */
+  scale?: DrawingScale;
+  /** Kaldes, når en hjælpelinje trækkes fra en lineal og slippes på en side (brøkdel 0–1 af den viste side). */
+  onCreateGuide?: (pageNumber: number, orientation: GuideOrientation, fraction: number) => void;
   /** Kobles på pdfjs-render-enginen (canvas + annotationslag). */
   renderPage?: (pageNumber: number, widthPx: number, heightPx: number) => ReactNode;
   /** Svævende elementer (dock m.m.) lægges oven på lærredet. */
@@ -32,63 +36,91 @@ interface CanvasAreaProps {
 
 /** 1 PDF-punkt = 96/72 CSS-pixel ved 100 % zoom. */
 const PT_TO_PX = 96 / 72;
-/** 1 cm = 72 / 2,54 PDF-punkter. */
-const CM_TO_PT = 72 / 2.54;
 
-const RULER_SIZE = 16;
+const RULER_SIZE = 18;
 
-/** Linealer i centimeter langs sidens top og venstre kant (uden for siden). */
-function PageRulers({ widthPx, heightPx, cmPx }: { widthPx: number; heightPx: number; cmPx: number }): React.JSX.Element {
+export type GuideOrientation = 'horizontal' | 'vertical';
+
+interface PageRulersProps {
+  widthPx: number;
+  heightPx: number;
+  scale: DrawingScale;
+  pxPerPt: number;
+  onStartGuide: (orientation: GuideOrientation, event: ReactPointerEvent<HTMLDivElement>) => void;
+}
+
+/**
+ * Linealer langs sidens top og venstre kant i tegningens virkelige mål
+ * (målestok fra dokumentet). Træk fra en lineal ind på siden for at lave en hjælpelinje.
+ */
+function PageRulers({ widthPx, heightPx, scale, pxPerPt, onStartGuide }: PageRulersProps): React.JSX.Element {
+  const division = rulerDivision(scale, pxPerPt);
+  const majorPx = division.majorPt * pxPerPt;
+  const minorPx = division.minorPt * pxPerPt;
   const ticks = (direction: 'right' | 'bottom'): string =>
-    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.9) 0 1px, transparent 1px ${cmPx}px), ` +
-    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.45) 0 1px, transparent 1px ${cmPx / 2}px)`;
-  const labelEvery = cmPx < 18 ? 5 : cmPx < 30 ? 2 : 1;
+    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.95) 0 1px, transparent 1px ${majorPx}px), ` +
+    `repeating-linear-gradient(to ${direction}, rgba(100,116,139,0.5) 0 1px, transparent 1px ${minorPx}px)`;
   const labels = (lengthPx: number): number[] =>
-    Array.from({ length: Math.floor(lengthPx / cmPx) + 1 }, (_, index) => index).filter(
-      (cm) => cm > 0 && cm % labelEvery === 0,
-    );
+    Array.from({ length: Math.floor(lengthPx / majorPx) + 1 }, (_, index) => index).filter((i) => i > 0);
   const rulerClass =
-    'pointer-events-none absolute overflow-hidden bg-slate-50 text-[9px] leading-none text-slate-500 dark:bg-slate-800 dark:text-slate-400';
+    'absolute select-none overflow-hidden bg-slate-50 text-[9px] leading-none text-slate-500 dark:bg-slate-800 dark:text-slate-400';
+  const title = (orientation: GuideOrientation) =>
+    `Lineal i ${scale.unit} (${scale.label}). Træk ind på siden for en ${orientation === 'horizontal' ? 'vandret' : 'lodret'} hjælpelinje.`;
 
   return (
     <>
       <div
         aria-hidden="true"
+        className="pointer-events-none absolute flex items-center justify-center rounded-sm bg-slate-200 text-[9px] font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-300"
+        style={{ left: -RULER_SIZE - 4, top: -RULER_SIZE - 4, width: RULER_SIZE, height: RULER_SIZE }}
+      >
+        {scale.unit}
+      </div>
+      <div
+        data-ruler="top"
+        title={title('horizontal')}
         className={rulerClass}
+        onPointerDown={(e) => onStartGuide('horizontal', e)}
         style={{
           left: 0,
           top: -RULER_SIZE - 4,
           width: widthPx,
           height: RULER_SIZE,
+          cursor: 'row-resize',
+          touchAction: 'none',
           backgroundImage: ticks('right'),
           backgroundSize: `100% ${RULER_SIZE / 2}px, 100% ${RULER_SIZE / 4}px`,
           backgroundRepeat: 'no-repeat',
           backgroundPosition: 'bottom, bottom',
         }}
       >
-        {labels(widthPx).map((cm) => (
-          <span key={cm} className="absolute top-0.5" style={{ left: cm * cmPx + 2 }}>
-            {cm}
+        {labels(widthPx).map((i) => (
+          <span key={i} className="pointer-events-none absolute top-0.5" style={{ left: i * majorPx + 2 }}>
+            {rulerNumber(i * division.majorMm, scale.unit)}
           </span>
         ))}
       </div>
       <div
-        aria-hidden="true"
+        data-ruler="left"
+        title={title('vertical')}
         className={rulerClass}
+        onPointerDown={(e) => onStartGuide('vertical', e)}
         style={{
           top: 0,
           left: -RULER_SIZE - 4,
           width: RULER_SIZE,
           height: heightPx,
+          cursor: 'col-resize',
+          touchAction: 'none',
           backgroundImage: ticks('bottom'),
           backgroundSize: `${RULER_SIZE / 2}px 100%, ${RULER_SIZE / 4}px 100%`,
           backgroundRepeat: 'no-repeat',
           backgroundPosition: 'right, right',
         }}
       >
-        {labels(heightPx).map((cm) => (
-          <span key={cm} className="absolute left-0.5" style={{ top: cm * cmPx + 2 }}>
-            {cm}
+        {labels(heightPx).map((i) => (
+          <span key={i} className="pointer-events-none absolute left-px" style={{ top: i * majorPx + 2 }}>
+            {rulerNumber(i * division.majorMm, scale.unit)}
           </span>
         ))}
       </div>
@@ -116,8 +148,9 @@ export function CanvasArea({
   onDropFiles,
   onSelectPage,
   onFitZoom,
-  showGrid,
   showRulers,
+  scale = PAPER_SCALE,
+  onCreateGuide,
   renderPage,
   children,
 }: CanvasAreaProps): React.JSX.Element {
@@ -172,6 +205,52 @@ export function CanvasArea({
     if (observedPage.current === activePage) return;
     pageRefs.current.get(activePage)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [activePage]);
+
+  /* ---------------- Hjælpelinjer trækkes ud fra linealerne ---------------- */
+
+  const [guideDraft, setGuideDraft] = useState<{
+    pageNumber: number;
+    orientation: GuideOrientation;
+    fraction: number;
+  } | null>(null);
+  const onCreateGuideRef = useRef(onCreateGuide);
+  onCreateGuideRef.current = onCreateGuide;
+
+  const startGuide = (
+    pageNumber: number,
+    orientation: GuideOrientation,
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): void => {
+    if (event.button !== 0 || onCreateGuideRef.current === undefined) return;
+    event.preventDefault();
+    const element = pageRefs.current.get(pageNumber);
+    if (element === undefined) return;
+    const fractionAt = (clientX: number, clientY: number): number => {
+      const rect = element.getBoundingClientRect();
+      return orientation === 'horizontal'
+        ? (clientY - rect.top) / Math.max(1, rect.height)
+        : (clientX - rect.left) / Math.max(1, rect.width);
+    };
+    setGuideDraft({ pageNumber, orientation, fraction: -1 });
+    const move = (e: PointerEvent): void => setGuideDraft({ pageNumber, orientation, fraction: fractionAt(e.clientX, e.clientY) });
+    const up = (e: PointerEvent): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      setGuideDraft(null);
+      const fraction = fractionAt(e.clientX, e.clientY);
+      if (fraction > 0 && fraction < 1) onCreateGuideRef.current?.(pageNumber, orientation, fraction);
+    };
+    const cancel = (): void => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      setGuideDraft(null);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+  };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>): void => {
     event.preventDefault();
@@ -235,7 +314,7 @@ export function CanvasArea({
         >
           <div className={cx('flex min-w-max flex-col items-center px-10 pb-32', showRulers ? 'gap-10 pt-12' : 'gap-6 pt-8')}>
             {document.pages.map((page) => {
-              const cmPx = CM_TO_PT * PT_TO_PX * document.zoom;
+              const pxPerPt = PT_TO_PX * document.zoom;
               const size = document.pageSizes[page.pageNumber - 1] ?? { width: 595, height: 842 };
               const sideways = page.rotation === 90 || page.rotation === 270;
               const widthPx = Math.round((sideways ? size.height : size.width) * PT_TO_PX * document.zoom);
@@ -252,7 +331,26 @@ export function CanvasArea({
                   style={{ width: widthPx, height: heightPx }}
                   className={cx('relative shrink-0', showRulers ? 'scroll-mt-10' : 'scroll-mt-6')}
                 >
-                  {showRulers && <PageRulers widthPx={widthPx} heightPx={heightPx} cmPx={cmPx} />}
+                  {showRulers && (
+                    <PageRulers
+                      widthPx={widthPx}
+                      heightPx={heightPx}
+                      scale={scale}
+                      pxPerPt={pxPerPt}
+                      onStartGuide={(orientation, event) => startGuide(page.pageNumber, orientation, event)}
+                    />
+                  )}
+                  {guideDraft?.pageNumber === page.pageNumber && guideDraft.fraction >= 0 && guideDraft.fraction <= 1 && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute z-10 border-cyan-500"
+                      style={
+                        guideDraft.orientation === 'horizontal'
+                          ? { left: 0, right: 0, top: guideDraft.fraction * heightPx, borderTopWidth: 1, borderStyle: 'dashed' }
+                          : { top: 0, bottom: 0, left: guideDraft.fraction * widthPx, borderLeftWidth: 1, borderStyle: 'dashed' }
+                      }
+                    />
+                  )}
                   <div
                     onPointerDown={() => {
                       observedPage.current = page.pageNumber;
@@ -269,17 +367,6 @@ export function CanvasArea({
                       <div className="flex h-full w-full items-center justify-center text-sm text-slate-300">
                         Side {page.pageNumber}
                       </div>
-                    )}
-                    {showGrid && (
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-0"
-                        style={{
-                          backgroundImage:
-                            'linear-gradient(to right, rgba(99,102,241,0.18) 1px, transparent 1px), linear-gradient(to bottom, rgba(99,102,241,0.18) 1px, transparent 1px)',
-                          backgroundSize: `${cmPx}px ${cmPx}px`,
-                        }}
-                      />
                     )}
                     {page.isDeleted && (
                       <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-sm font-medium text-rose-600">

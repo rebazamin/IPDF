@@ -6,6 +6,8 @@ import { ZOOM_STEPS } from './useStudioSession';
 interface StatusBarProps {
   isDesktop: boolean;
   activeToolLabel: string;
+  /** Tegningens målestok, fx "1:100 · m". */
+  scaleLabel?: string | null;
   page: { current: number; total: number } | null;
   zoom: number | null;
   onPageChange: (pageNumber: number) => void;
@@ -16,6 +18,7 @@ interface StatusBarProps {
 export function StatusBar({
   isDesktop,
   activeToolLabel,
+  scaleLabel = null,
   page,
   zoom,
   onPageChange,
@@ -59,6 +62,12 @@ export function StatusBar({
       <span className="flex items-center gap-1">
         Værktøj: <span className="font-medium text-slate-700 dark:text-slate-200">{activeToolLabel}</span>
       </span>
+
+      {scaleLabel !== null && (
+        <span className="flex items-center gap-1">
+          Målestok: <span className="font-medium text-slate-700 dark:text-slate-200">{scaleLabel}</span>
+        </span>
+      )}
 
       <span className="flex-1" />
 

@@ -4,6 +4,7 @@ import type { PdfPageInfo } from '../../shared/types';
 import { useStudioStore, type StudioDocument } from '../store/session';
 import { displaySize, pageMatrix } from './coordinates';
 import type { LoadedDocument } from './document';
+import { MeasureLayer } from './MeasureLayer';
 import { Overlay } from './Overlay';
 import './textLayer.css';
 
@@ -180,6 +181,7 @@ export function PageView({ doc, pageNumber, widthPx, heightPx, thumbnail = false
             box={box}
             thumbnail={thumbnail}
           />
+          {!thumbnail && <MeasureLayer doc={doc} info={info} box={box} pxPerPt={scale} />}
         </>
       )}
     </div>

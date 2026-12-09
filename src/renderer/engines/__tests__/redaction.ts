@@ -8,7 +8,7 @@ import {
   PDFRawStream,
   rgb,
 } from 'pdf-lib';
-import type { PdfDocumentState } from '../../../shared/types';
+import { PAPER_SCALE, type PdfDocumentState } from '../../../shared/types';
 import { exportDocument } from '../exportDocument';
 
 /** Run in the browser preview. Inspect the image stream itself, independently
@@ -39,6 +39,9 @@ export async function checkRedaction(): Promise<void> {
     zoom: 1,
     isDirty: true,
     totalPages: 2,
+    measurements: [],
+    guides: [],
+    scale: PAPER_SCALE,
     pages: [
       { pageNumber: 1, rotation: 270, isDeleted: false, cropBox: null },
       { pageNumber: 2, rotation: 0, isDeleted: true, cropBox: null },

@@ -3,11 +3,15 @@ import { create } from 'zustand';
 import {
   DEFAULT_OCR_LANGUAGES,
   MAX_PDF_FILE_SIZE_BYTES,
+  PAPER_SCALE,
   type CompressionLevel,
+  type DrawingScale,
   type EngineCapabilities,
   type OpenedPdfFile,
   type PdfAnnotation,
   type PdfDocumentState,
+  type PdfGuide,
+  type PdfMeasurement,
   type PdfOperationResult,
   type PdfPageInfo,
   type PdfPermissions,
@@ -39,7 +43,8 @@ export const ZOOM_MIN = 0.25;
 export const ZOOM_MAX = 4;
 export const ZOOM_STEPS: readonly number[] = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
 
-type Edits = Pick<PdfDocumentState, 'pages' | 'annotations'>;
+type Edits = Pick<PdfDocumentState, 'pages' | 'annotations' | 'measurements' | 'guides' | 'scale'>;
+export type MeasureTool = 'distance' | 'perimeter' | 'area' | 'calibrate';
 interface Version extends Edits {
   data: Uint8Array;
   protection: ProtectOptions | null;
@@ -63,6 +68,14 @@ interface SessionData {
   documents: StudioDocument[];
   activeDocumentId: string | null;
   activeTool: ToolType;
+  /** Aktivt måleværktøj (overtager musen fra annotationsværktøjerne), eller null. */
+  measureTool: MeasureTool | null;
+  selectedMeasurementId: string | null;
+  /** Kalibrering venter på brugerens virkelige længde for en målt linje (PDF-punkter). */
+  pendingCalibration: { lengthPt: number } | null;
+  snapEnabled: boolean;
+  showGrid: boolean;
+  showRulers: boolean;
   capabilities: EngineCapabilities | null;
   tasks: TaskProgressEvent[];
   toasts: Toast[];
@@ -78,8 +91,7 @@ function update(id: string, change: (doc: StudioDocument) => StudioDocument) {
 }
 
 function version(doc: StudioDocument): Version {
-  const { pages, annotations } = doc.state;
-  return { pages, annotations, data: doc.data, protection: doc.protection };
+  return { ...edits(doc), data: doc.data, protection: doc.protection };
 }
 
 function matches(doc: StudioDocument, check: Version | null) {
@@ -88,7 +100,10 @@ function matches(doc: StudioDocument, check: Version | null) {
     doc.data === check.data &&
     doc.protection === check.protection &&
     doc.state.pages === check.pages &&
-    doc.state.annotations === check.annotations
+    doc.state.annotations === check.annotations &&
+    doc.state.measurements === check.measurements &&
+    doc.state.guides === check.guides &&
+    doc.state.scale === check.scale
   );
 }
 
@@ -97,7 +112,8 @@ function dirty(doc: StudioDocument): StudioDocument {
 }
 
 function edits(doc: StudioDocument): Edits {
-  return { pages: doc.state.pages, annotations: doc.state.annotations };
+  const { pages, annotations, measurements, guides, scale } = doc.state;
+  return { pages, annotations, measurements, guides, scale };
 }
 
 function revision(doc: StudioDocument): Revision {
@@ -159,7 +175,13 @@ async function travel(direction: 'past' | 'future') {
           [direction]: d[direction].slice(0, -1),
           [opposite]: [...d[opposite], revision(d)],
         },
-        { pages: next.pages, annotations: next.annotations },
+        {
+          pages: next.pages,
+          annotations: next.annotations,
+          measurements: next.measurements,
+          guides: next.guides,
+          scale: next.scale,
+        },
       ),
     );
     if (replacement) doc.release();
@@ -200,6 +222,9 @@ async function makeDocument(file: OpenedPdfFile, isDirty: boolean): Promise<Stud
       totalPages: loaded.pages.length,
       pages: loaded.pages,
       annotations: [],
+      measurements: [],
+      guides: [],
+      scale: PAPER_SCALE,
       activePage: 1,
       zoom: 1,
       isDirty,
@@ -376,6 +401,9 @@ async function processActive(run: (s: PdfSource) => Promise<PdfOperationResult>)
         ...replacement.state,
         id: d.state.id,
         zoom: d.state.zoom,
+        // Målinger er brændt ind i den nye fil. Målestok og hjælpelinjer følger med.
+        scale: d.state.scale,
+        guides: replacement.state.totalPages === d.state.totalPages ? d.state.guides : [],
         activePage: Math.max(1, Math.min(visibleBefore, replacement.state.totalPages)),
       },
     }));
@@ -442,10 +470,87 @@ const actions = {
   setActivePage,
   selectAnnotation,
   setActiveDocumentId(id: string | null) {
-    useStudioStore.setState({ activeDocumentId: id });
+    useStudioStore.setState({ activeDocumentId: id, selectedMeasurementId: null, pendingCalibration: null });
   },
   setActiveTool(tool: ToolType) {
-    useStudioStore.setState({ activeTool: tool });
+    useStudioStore.setState({ activeTool: tool, measureTool: null, pendingCalibration: null });
+  },
+  setMeasureTool(tool: MeasureTool | null) {
+    selectAnnotation(null);
+    useStudioStore.setState({
+      measureTool: tool,
+      activeTool: 'select',
+      pendingCalibration: null,
+      selectedMeasurementId: null,
+    });
+  },
+  setSnapEnabled(snapEnabled: boolean) {
+    useStudioStore.setState({ snapEnabled });
+  },
+  toggleGrid() {
+    useStudioStore.setState((s) => ({ showGrid: !s.showGrid }));
+  },
+  toggleRulers() {
+    useStudioStore.setState((s) => ({ showRulers: !s.showRulers }));
+  },
+  selectMeasurement(id: string | null) {
+    useStudioStore.setState({ selectedMeasurementId: id });
+  },
+  addMeasurement(m: PdfMeasurement) {
+    const minimum = m.kind === 'area' ? 3 : 2;
+    commit((d) =>
+      d.state.pages[m.pageNumber - 1] && m.points.length >= minimum
+        ? { ...edits(d), measurements: [...d.state.measurements, m] }
+        : null,
+    );
+  },
+  removeMeasurement(id: string) {
+    commit((d) =>
+      d.state.measurements.some((m) => m.id === id)
+        ? { ...edits(d), measurements: d.state.measurements.filter((m) => m.id !== id) }
+        : null,
+    );
+    if (useStudioStore.getState().selectedMeasurementId === id) useStudioStore.setState({ selectedMeasurementId: null });
+  },
+  clearMeasurements() {
+    commit((d) => (d.state.measurements.length ? { ...edits(d), measurements: [] } : null));
+    useStudioStore.setState({ selectedMeasurementId: null });
+  },
+  addGuide(guide: Omit<PdfGuide, 'id'>) {
+    commit((d) =>
+      d.state.pages[guide.pageNumber - 1] && Number.isFinite(guide.position)
+        ? { ...edits(d), guides: [...d.state.guides, { ...guide, id: crypto.randomUUID() }] }
+        : null,
+    );
+  },
+  moveGuide(id: string, position: number) {
+    commit((d) =>
+      d.state.guides.some((g) => g.id === id && g.position !== position) && Number.isFinite(position)
+        ? { ...edits(d), guides: d.state.guides.map((g) => (g.id === id ? { ...g, position } : g)) }
+        : null,
+    );
+  },
+  removeGuide(id: string) {
+    commit((d) =>
+      d.state.guides.some((g) => g.id === id) ? { ...edits(d), guides: d.state.guides.filter((g) => g.id !== id) } : null,
+    );
+  },
+  clearGuides() {
+    commit((d) => (d.state.guides.length ? { ...edits(d), guides: [] } : null));
+  },
+  setScale(scale: DrawingScale) {
+    if (!(scale.mmPerPoint > 0) || !Number.isFinite(scale.mmPerPoint)) return;
+    commit((d) =>
+      d.state.scale.mmPerPoint === scale.mmPerPoint && d.state.scale.unit === scale.unit && d.state.scale.label === scale.label
+        ? null
+        : { ...edits(d), scale },
+    );
+  },
+  requestCalibration(lengthPt: number) {
+    useStudioStore.setState({ pendingCalibration: lengthPt > 0 ? { lengthPt } : null });
+  },
+  cancelCalibration() {
+    useStudioStore.setState({ pendingCalibration: null });
   },
   stepZoom(direction: 1 | -1) {
     const zoom = active()?.state.zoom;
@@ -507,6 +612,12 @@ export const useStudioStore = create<SessionData & typeof actions>(() => ({
   documents: [],
   activeDocumentId: null,
   activeTool: 'select',
+  measureTool: null,
+  selectedMeasurementId: null,
+  pendingCalibration: null,
+  snapEnabled: true,
+  showGrid: false,
+  showRulers: false,
   capabilities: null,
   tasks: [],
   toasts: [],
