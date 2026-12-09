@@ -18,7 +18,7 @@ import { Artwork } from './Artwork';
 import { acquireDocument, type LoadedDocument } from './document';
 import { toPdfLib, type Box, type PageGeometry } from './coordinates';
 import { measurementsToAnnotations } from './measure';
-import { baselineOffset, canvasFont, pdfStandardFont, textPadding } from './fonts';
+import { baselineOffset, canvasFont, frameToStored, pdfStandardFont, textFrame, textPadding } from './fonts';
 
 function canvasFor(box: Box) {
   // 216 dpi for ordinary pages. Bound memory and dimensions for plan drawings.
@@ -62,6 +62,7 @@ async function paintText(ctx: CanvasRenderingContext2D, a: PdfAnnotation, box: B
   }
   const left = (a.x - box.x) * scale;
   const top = (a.y - box.y) * scale;
+  const frame = textFrame(a);
   ctx.save();
   ctx.beginPath();
   ctx.rect(left, top, a.width * scale, a.height * scale);
@@ -70,18 +71,21 @@ async function paintText(ctx: CanvasRenderingContext2D, a: PdfAnnotation, box: B
     ctx.fillStyle = a.background;
     ctx.fillRect(left, top, a.width * scale, a.height * scale);
   }
+  // Tegn i tekstens egen (evt. drejede) ramme.
+  ctx.translate((frame.corner.x - box.x) * scale, (frame.corner.y - box.y) * scale);
+  ctx.rotate((-frame.angle * Math.PI) / 180);
   if (a.type === 'form-text') {
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(left, top, a.width * scale, a.height * scale);
+    ctx.fillRect(0, 0, frame.length * scale, frame.depth * scale);
     ctx.strokeStyle = a.color;
     ctx.lineWidth = scale;
-    ctx.strokeRect(left + scale / 2, top + scale / 2, a.width * scale - scale, a.height * scale - scale);
+    ctx.strokeRect(scale / 2, scale / 2, frame.length * scale - scale, frame.depth * scale - scale);
   }
   ctx.font = fontSpec;
   ctx.fillStyle = a.color;
   ctx.textBaseline = 'alphabetic';
   (a.content ?? '').split(/\r?\n/).forEach((line, i) => {
-    ctx.fillText(line, left + textPadding(a) * scale, top + baselineOffset(size, i, a) * scale);
+    ctx.fillText(line, textPadding(a) * scale, baselineOffset(size, i, a) * scale);
   });
   ctx.restore();
 }
@@ -191,9 +195,11 @@ async function drawAnnotation(
       if (a.type === 'form-text')
         page.drawRectangle({ ...rect, color: rgb(1, 1, 1), borderColor: color, borderWidth: 1 / g.unit });
       const size = a.fontSize ?? 14;
+      const frame = textFrame(a);
       lines.forEach((line, i) =>
         page.drawText(line, {
-          ...toPdfLib({ x: a.x + textPadding(a), y: a.y + baselineOffset(size, i, a) }, g),
+          ...toPdfLib(frameToStored(frame, { x: textPadding(a), y: baselineOffset(size, i, a) }), g),
+          rotate: degrees(frame.angle),
           size: size / g.unit,
           font: face,
           color,

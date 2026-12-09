@@ -171,3 +171,66 @@ export function textPadding(a: Pick<PdfAnnotation, 'background'>): number {
 export function baselineOffset(size: number, lineIndex: number, a: Pick<PdfAnnotation, 'background'>): number {
   return textPadding(a) / 2 + size * (ASCENT + lineIndex * LINE_HEIGHT);
 }
+
+/* ------------------------------------------------------------------ */
+/* Drejet tekst (fx på sider med /Rotate 90)                           */
+/* ------------------------------------------------------------------ */
+
+export interface TextFrame {
+  /** Lagret punkt for tekstboksens lokale øverste venstre hjørne (start af første linje). */
+  corner: { x: number; y: number };
+  /** Læseretning i lagrede koordinater (y nedad). */
+  dir: { x: number; y: number };
+  /** Lokal "nedad" (fra første linje mod de næste). */
+  down: { x: number; y: number };
+  /** Længde langs teksten og dybde på tværs (lokale mål). */
+  length: number;
+  depth: number;
+  angle: number;
+}
+
+type Rect = Pick<PdfAnnotation, 'x' | 'y' | 'width' | 'height' | 'textRotation'>;
+
+export function textFrame(a: Rect): TextFrame {
+  const angle = a.textRotation ?? 0;
+  const rad = (angle * Math.PI) / 180;
+  const dir = { x: Math.round(Math.cos(rad)), y: -Math.round(Math.sin(rad)) };
+  const down = { x: -dir.y, y: dir.x };
+  const corner =
+    angle === 90
+      ? { x: a.x, y: a.y + a.height }
+      : angle === 180
+        ? { x: a.x + a.width, y: a.y + a.height }
+        : angle === 270
+          ? { x: a.x + a.width, y: a.y }
+          : { x: a.x, y: a.y };
+  const sideways = angle === 90 || angle === 270;
+  return { corner, dir, down, length: sideways ? a.height : a.width, depth: sideways ? a.width : a.height, angle };
+}
+
+/** Lokalt punkt (langs, på tværs) → lagret punkt. */
+export function frameToStored(f: TextFrame, local: { x: number; y: number }): { x: number; y: number } {
+  return {
+    x: f.corner.x + f.dir.x * local.x + f.down.x * local.y,
+    y: f.corner.y + f.dir.y * local.x + f.down.y * local.y,
+  };
+}
+
+/** Ny lokal størrelse med fast starthjørne. */
+export function withLocalSize<T extends Rect>(a: T, length: number, depth: number): T {
+  const f = textFrame(a);
+  const sideways = f.angle === 90 || f.angle === 270;
+  const width = sideways ? depth : length;
+  const height = sideways ? length : depth;
+  const c = f.corner;
+  switch (f.angle) {
+    case 90:
+      return { ...a, width, height, x: c.x, y: c.y - height };
+    case 180:
+      return { ...a, width, height, x: c.x - width, y: c.y - height };
+    case 270:
+      return { ...a, width, height, x: c.x - width, y: c.y };
+    default:
+      return { ...a, width, height, x: c.x, y: c.y };
+  }
+}

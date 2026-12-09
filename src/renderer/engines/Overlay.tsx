@@ -164,6 +164,7 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
         background: colors.background,
         strokeWidth: 1,
         fontSize: line.fontSize,
+        textRotation: line.rotation,
         fontFamily: detected.fontFamily,
         fontWeight: detected.fontWeight,
         fontStyle: detected.fontStyle,
@@ -175,13 +176,21 @@ export function Overlay({ doc, info, box, thumbnail }: Props) {
   /** Ny tekst arver font, størrelse og farve fra nærmeste tekst på siden. */
   const beginNewText = async (a: PdfAnnotation) => {
     const near = nearestLine(lines, { x: a.x, y: a.y });
-    let next: PdfAnnotation = { ...a, content: a.content ?? '', fontSize: a.fontSize ?? 12, fontFamily: 'Helvetica' };
+    // Ny tekst står altid vandret i visningen – også på sider med /Rotate.
+    let next: PdfAnnotation = {
+      ...a,
+      content: a.content ?? '',
+      fontSize: a.fontSize ?? 12,
+      fontFamily: 'Helvetica',
+      textRotation: info.rotation,
+    };
     if (near && a.type === 'text') {
       const detected = await detectFont(doc.loaded, info.pageNumber, near);
       const colors = sampleColors(pageCanvas(), view, near);
       next = {
         ...next,
         fontSize: near.fontSize,
+        textRotation: near.rotation,
         fontFamily: detected.fontFamily,
         fontWeight: detected.fontWeight,
         fontStyle: detected.fontStyle,

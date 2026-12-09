@@ -1,5 +1,5 @@
 import type { PdfAnnotation } from '../../shared/types';
-import { baselineOffset, cssFamily, textPadding } from './fonts';
+import { baselineOffset, cssFamily, textFrame, textPadding } from './fonts';
 
 export function imageContent(a: PdfAnnotation): string {
   if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=\s]+$/i.test(a.content ?? '')) {
@@ -19,20 +19,20 @@ export function Artwork({ a }: { a: PdfAnnotation }): React.JSX.Element {
     case 'highlight':
       return <rect {...rect} fill={color} />;
     case 'form-text':
-    case 'text':
-      return (
-        <svg {...rect} overflow="hidden">
+    case 'text': {
+      const frame = textFrame(a);
+      const lines = (
+        <svg x={0} y={0} width={frame.length} height={frame.depth} overflow="hidden">
           {a.type === 'form-text' && (
             <rect
               x={0.5}
               y={0.5}
-              width={Math.max(0, width - 1)}
-              height={Math.max(0, height - 1)}
+              width={Math.max(0, frame.length - 1)}
+              height={Math.max(0, frame.depth - 1)}
               fill="white"
               stroke={color}
             />
           )}
-          {a.background && <rect x={0} y={0} width={width} height={height} fill={a.background} />}
           <text
             fill={color}
             fontSize={size}
@@ -49,6 +49,13 @@ export function Artwork({ a }: { a: PdfAnnotation }): React.JSX.Element {
           </text>
         </svg>
       );
+      return (
+        <g>
+          {a.background && <rect {...rect} fill={a.background} />}
+          <g transform={`translate(${frame.corner.x} ${frame.corner.y}) rotate(${-frame.angle})`}>{lines}</g>
+        </g>
+      );
+    }
     case 'form-checkbox':
       return (
         <svg {...rect} viewBox="0 0 20 20" preserveAspectRatio="none">

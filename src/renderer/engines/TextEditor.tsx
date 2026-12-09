@@ -16,7 +16,9 @@ import {
   LINE_HEIGHT,
   missingChars,
   STANDARD_FAMILIES,
+  textFrame,
   textPadding,
+  withLocalSize,
 } from './fonts';
 
 interface Props {
@@ -38,13 +40,16 @@ function measure(a: PdfAnnotation, text: string): number {
   return Math.max(0, ...text.split(/\r?\n/).map((line) => ctx.measureText(line).width));
 }
 
-/** Tilpasser rektanglet til teksten; en dækflade bliver aldrig mindre end originalen. */
-function fit(a: PdfAnnotation, minWidth: number, minHeight: number): PdfAnnotation {
+/**
+ * Tilpasser rektanglet til teksten (i tekstens egen retning); en dækflade bliver
+ * aldrig mindre end originalen. minLength/minDepth er lokale mål.
+ */
+function fit(a: PdfAnnotation, minLength: number, minDepth: number): PdfAnnotation {
   const size = a.fontSize ?? 14;
   const lines = Math.max(1, (a.content ?? '').split(/\r?\n/).length);
-  const width = measure(a, a.content ?? '') + textPadding(a) * 2 + 1;
-  const height = size * (ASCENT + 0.3 + (lines - 1) * LINE_HEIGHT) + textPadding(a);
-  return { ...a, width: Math.max(minWidth, width), height: Math.max(minHeight, height) };
+  const length = measure(a, a.content ?? '') + textPadding(a) * 2 + 1;
+  const depth = size * (ASCENT + 0.3 + (lines - 1) * LINE_HEIGHT) + textPadding(a);
+  return withLocalSize(a, Math.max(minLength, length), Math.max(minDepth, depth));
 }
 
 const toolbarButton =
@@ -55,9 +60,10 @@ export function TextEditor({ annotation, locate, onCommit, onCancel, onDelete }:
   const [position, setPosition] = useState(locate());
   const container = useRef<HTMLDivElement>(null);
   const area = useRef<HTMLTextAreaElement>(null);
+  const initialFrame = textFrame(annotation);
   const minimum = useRef({
-    width: annotation.background ? annotation.width : 0,
-    height: annotation.background ? annotation.height : 0,
+    width: annotation.background ? initialFrame.length : 0,
+    height: annotation.background ? initialFrame.depth : 0,
   });
   const original = embeddedFont(annotation.fontFamily);
   const draftRef = useRef(draft);
@@ -98,6 +104,7 @@ export function TextEditor({ annotation, locate, onCommit, onCancel, onDelete }:
   if (position === null) return null;
 
   const fitted = fit(draft, minimum.current.width, minimum.current.height);
+  const local = textFrame(fitted);
   const { pxPerPt } = position;
   const size = draft.fontSize ?? 14;
   const missing = missingChars(draft.fontFamily, draft.content ?? '');
@@ -136,7 +143,7 @@ export function TextEditor({ annotation, locate, onCommit, onCancel, onDelete }:
     onCommit(result);
   };
 
-  const toolbarTop = position.top - 42 < 8 ? position.top + fitted.height * pxPerPt + 6 : position.top - 42;
+  const toolbarTop = position.top - 42 < 8 ? position.top + local.depth * pxPerPt + 6 : position.top - 42;
 
   return createPortal(
     <div ref={container} data-text-editor="" className="fixed inset-0 z-40" style={{ pointerEvents: 'none' }}>
@@ -219,7 +226,7 @@ export function TextEditor({ annotation, locate, onCommit, onCancel, onDelete }:
         <div
           role="status"
           className="absolute rounded-md bg-amber-50 px-2 py-1 text-[11px] text-amber-800 shadow dark:bg-amber-500/20 dark:text-amber-100"
-          style={{ left: Math.max(8, position.left), top: position.top + fitted.height * pxPerPt + 6, pointerEvents: 'auto' }}
+          style={{ left: Math.max(8, position.left), top: position.top + local.depth * pxPerPt + 6, pointerEvents: 'auto' }}
         >
           {missing.slice(0, 6).join(' ')} findes ikke i originalfonten – gemmes med {STANDARD_FAMILIES.find((f) => f.id === fallbackFamily(draft.fontFamily))?.label}.
         </div>
@@ -247,8 +254,8 @@ export function TextEditor({ annotation, locate, onCommit, onCancel, onDelete }:
           pointerEvents: 'auto',
           left: position.left,
           top: position.top,
-          width: fitted.width * pxPerPt + 2,
-          height: fitted.height * pxPerPt + 2,
+          width: local.length * pxPerPt + 2,
+          height: local.depth * pxPerPt + 2,
           padding: `${(textPadding(draft) / 2) * pxPerPt}px ${textPadding(draft) * pxPerPt}px 0`,
           margin: 0,
           border: 0,

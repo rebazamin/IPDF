@@ -3,13 +3,14 @@
  * "Rediger PDF" kan klikke direkte på en tekst og erstatte den med samme udseende.
  * Alle koordinater er lagrede koordinater (PDF-punkter, urotereret side, y nedad).
  */
-import type { HexColor, PdfPoint } from '../../shared/types';
+import type { HexColor, PageRotation, PdfPoint } from '../../shared/types';
 import { fromPdfLib, type Box } from './coordinates';
 import type { LoadedDocument } from './document';
 import { registerEmbeddedFont, traitsFromName, type StandardFamily } from './fonts';
 
 export interface TextLine {
   str: string;
+  /** Akse-rettet rektangel i lagrede koordinater (til klik og dækfelt). */
   x: number;
   y: number;
   width: number;
@@ -18,6 +19,8 @@ export interface TextLine {
   fontSize: number;
   /** pdf.js-intern font-id (fx "g_d0_f1"). */
   fontId: string;
+  /** Tekstens retning i PDF'en (grader mod uret). */
+  rotation: PageRotation;
 }
 
 interface TextItemLike {
@@ -29,56 +32,105 @@ interface TextItemLike {
   hasEOL?: boolean;
 }
 
+interface Run {
+  str: string;
+  fontId: string;
+  size: number;
+  rotation: PageRotation;
+  /** Position langs teksten (t) og på tværs (n) i PDF-rum, målt i tekstens egen retning. */
+  t: number;
+  n: number;
+  length: number;
+  origin: { x: number; y: number };
+}
+
 const cache = new WeakMap<LoadedDocument, Map<number, Promise<TextLine[]>>>();
 
 function isTextItem(item: unknown): item is TextItemLike {
   return typeof item === 'object' && item !== null && 'str' in item && 'transform' in item;
 }
 
+function axisAngle(a: number, b: number): PageRotation | null {
+  const deg = (Math.atan2(b, a) * 180) / Math.PI;
+  const snapped = Math.round(deg / 90) * 90;
+  if (Math.abs(deg - snapped) > 1) return null; // skrå tekst understøttes ikke
+  const r = ((snapped % 360) + 360) % 360;
+  return r === 90 || r === 180 || r === 270 ? r : 0;
+}
+
 async function extract(loaded: LoadedDocument, pageNumber: number): Promise<TextLine[]> {
   const page = await loaded.pdf.getPage(pageNumber);
   const geometry = loaded.geometry[pageNumber - 1]!;
   const content = await page.getTextContent();
-  const raw: TextLine[] = [];
+  const runs: Run[] = [];
   for (const item of content.items) {
     if (!isTextItem(item) || item.str.trim().length === 0) continue;
     const [a = 1, b = 0, c = 0, d = 1, e = 0, f = 0] = item.transform;
-    // Kun vandret tekst (roteret tekst springes over).
-    if (Math.abs(b) > 0.01 || Math.abs(c) > 0.01 || a <= 0 || d <= 0) continue;
-    const size = Math.hypot(c, d) * geometry.unit;
-    const baseline = fromPdfLib({ x: e, y: f }, geometry);
-    raw.push({
+    const rotation = axisAngle(a, b);
+    if (rotation === null) continue;
+    const rad = (rotation * Math.PI) / 180;
+    const u = { x: Math.cos(rad), y: Math.sin(rad) }; // læseretning (PDF, y op)
+    const v = { x: -u.y, y: u.x }; // "op" for teksten
+    runs.push({
       str: item.str,
-      x: baseline.x,
-      y: baseline.y - size * 0.86,
-      width: Math.max(1, item.width * geometry.unit),
-      height: size * 1.12,
-      fontSize: size,
       fontId: item.fontName,
+      size: Math.hypot(c, d),
+      rotation,
+      t: e * u.x + f * u.y,
+      n: e * v.x + f * v.y,
+      length: Math.max(0.5, item.width),
+      origin: { x: e, y: f },
     });
   }
-  // Saml stykker på samme linje med samme font til én redigerbar linje.
-  raw.sort((p, q) => (Math.abs(p.y - q.y) < p.fontSize * 0.2 ? p.x - q.x : p.y - q.y));
-  const lines: TextLine[] = [];
-  for (const part of raw) {
-    const last = lines.at(-1);
-    const gap = last ? part.x - (last.x + last.width) : Infinity;
+  // Saml stykker på samme linje (samme retning, font og grundlinje) til én redigerbar linje.
+  runs.sort((p, q) => p.rotation - q.rotation || (Math.abs(p.n - q.n) < p.size * 0.2 ? p.t - q.t : q.n - p.n));
+  const merged: Run[] = [];
+  for (const run of runs) {
+    const last = merged.at(-1);
+    const gap = last ? run.t - (last.t + last.length) : Infinity;
     if (
       last &&
-      last.fontId === part.fontId &&
-      Math.abs(last.fontSize - part.fontSize) < 0.5 &&
-      Math.abs(last.y - part.y) < part.fontSize * 0.2 &&
-      gap > -part.fontSize * 0.3 &&
-      gap < part.fontSize * 0.6
+      last.rotation === run.rotation &&
+      last.fontId === run.fontId &&
+      Math.abs(last.size - run.size) < 0.5 &&
+      Math.abs(last.n - run.n) < run.size * 0.2 &&
+      gap > -run.size * 0.3 &&
+      gap < run.size * 0.6
     ) {
-      const space = gap > part.fontSize * 0.12 && !last.str.endsWith(' ') && !part.str.startsWith(' ') ? ' ' : '';
-      last.str += space + part.str;
-      last.width = part.x + part.width - last.x;
+      const space = gap > run.size * 0.12 && !last.str.endsWith(' ') && !run.str.startsWith(' ') ? ' ' : '';
+      last.str += space + run.str;
+      last.length = run.t + run.length - last.t;
     } else {
-      lines.push({ ...part });
+      merged.push({ ...run });
     }
   }
-  return lines;
+  return merged.map((run) => {
+    const rad = (run.rotation * Math.PI) / 180;
+    const u = { x: Math.cos(rad), y: Math.sin(rad) };
+    const v = { x: -u.y, y: u.x };
+    const descent = run.size * 0.26;
+    const ascent = run.size * 0.86;
+    const corners = [
+      { x: run.origin.x - v.x * descent, y: run.origin.y - v.y * descent },
+      { x: run.origin.x - v.x * descent + u.x * run.length, y: run.origin.y - v.y * descent + u.y * run.length },
+      { x: run.origin.x + v.x * ascent + u.x * run.length, y: run.origin.y + v.y * ascent + u.y * run.length },
+      { x: run.origin.x + v.x * ascent, y: run.origin.y + v.y * ascent },
+    ].map((p) => fromPdfLib(p, geometry));
+    const xs = corners.map((p) => p.x);
+    const ys = corners.map((p) => p.y);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    return {
+      str: run.str.trim(),
+      x,
+      y,
+      width: Math.max(...xs) - x,
+      height: Math.max(...ys) - y,
+      fontSize: run.size * geometry.unit,
+      fontId: run.fontId,
+      rotation: run.rotation,
+    };
+  });
 }
 
 export function textLines(loaded: LoadedDocument, pageNumber: number): Promise<TextLine[]> {

@@ -69,6 +69,11 @@ export interface PdfAnnotation {
    */
   background?: HexColor;
   /**
+   * Tekstens retning i PDF'en (grader mod uret, som i PDF). 0 = vandret.
+   * Bruges på sider med /Rotate, hvor teksten er drejet i filen men vises vandret.
+   */
+  textRotation?: PageRotation;
+  /**
    * Indhold afhængigt af type:
    *  - text / form-text: teksten
    *  - form-checkbox: 'true' | 'false'
